@@ -30,6 +30,10 @@ if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
 import bridger_repo_map  # noqa: E402
+try:
+    import bridger_board  # noqa: E402
+except ImportError:
+    bridger_board = None  # type: ignore[assignment]
 
 DOOM_LOOP_EXIT_CODE = 86
 DANGEROUS_CMD_EXIT_CODE = 126
@@ -493,6 +497,19 @@ def cmd_run(args: argparse.Namespace) -> int:
         if args.sync_drive:
             bridger_repo_map.sync_context_to_drive(workdir, project_name)
 
+    # Write 6-field receipt and update BOARD.json
+    if bridger_board is not None:
+        err_1line = error_block.splitlines()[0].strip()[:200] if error_block else ""
+        bridger_board.update_board(
+            workdir=exec_dir,
+            project_name=project_name,
+            task_name=args.task,
+            exit_code=overall_rc,
+            verify_passed=(verify_rc == 0 and reg_rc == 0),
+            error_1line=err_1line,
+            sync_drive=args.sync_drive,
+        )
+
     # Emit compact structured report to stdout (captured into Drive outbox/)
     out_lines = [
         "### Bridger Harness Summary",
@@ -519,6 +536,125 @@ def cmd_run(args: argparse.Namespace) -> int:
     out_lines.append("\n### Compact Output Tail\n```text\n" + tail_text + "\n```")
 
     print("\n".join(out_lines))
+    return overall_rc
+
+
+def cmd_apply_bundle(args: argparse.Namespace) -> int:
+    """Apply a 1-shot git bundle with hidden checkpoint, optional verify, push, and BOARD.json update."""
+    t0 = time.monotonic()
+    workdir = Path(args.workdir).expanduser().resolve()
+    bundle_path = Path(args.bundle).expanduser().resolve()
+    if not workdir.is_dir():
+        print(f"[bridger_harness] ERROR: workdir does not exist: {workdir}")
+        return 1
+    if not bundle_path.is_file():
+        print(f"[bridger_harness] ERROR: bundle file not found: {bundle_path}")
+        return 1
+    if not bridger_repo_map.is_git_repo(workdir):
+        print(f"[bridger_harness] ERROR: workdir is not a git repository: {workdir}")
+        return 1
+
+    project_name = args.project.strip() or workdir.name
+    bridger_dir = bridger_repo_map.init_bridger_dir(workdir, project_name)
+
+    exec_dir = workdir
+    active_worktree = ""
+    if args.worktree:
+        try:
+            exec_dir, active_worktree = ensure_worktree(workdir, args.worktree)
+        except RuntimeError as exc:
+            print(f"[bridger_harness] ERROR: {exc}")
+            return 1
+
+    checkpoint_ref = create_checkpoint(exec_dir, label=f"bundle_{Path(args.task).stem}") if args.checkpoint else ""
+    tmp_ref = f"refs/tmp/bridger_bundle_{os.getpid()}"
+
+    rc_fetch, out_fetch, err_fetch = run_git(["fetch", str(bundle_path), f"HEAD:{tmp_ref}"], exec_dir, timeout=60)
+    if rc_fetch != 0:
+        err_msg = err_fetch or out_fetch or "git fetch bundle failed"
+        if bridger_board is not None:
+            bridger_board.update_board(
+                workdir=exec_dir, project_name=project_name, task_name=args.task,
+                exit_code=rc_fetch, verify_passed=False, error_1line=err_msg, sync_drive=args.sync_drive,
+            )
+        print(f"[bridger_harness] ERROR: git fetch bundle failed: {err_msg}")
+        return rc_fetch
+
+    rc_merge, out_merge, err_merge = run_git(["merge", "--ff-only", tmp_ref], exec_dir, timeout=60)
+    if rc_merge != 0:
+        # Fallback to cherry-pick range if branches diverged cleanly
+        rc_merge, out_merge, err_merge = run_git(["cherry-pick", f"HEAD..{tmp_ref}"], exec_dir, timeout=60)
+        if rc_merge != 0:
+            run_git(["cherry-pick", "--abort"], exec_dir)
+    run_git(["update-ref", "-d", tmp_ref], exec_dir)
+
+    verify_rc = 0
+    verify_out = ""
+    verify_cmd = (args.verify or "").strip()
+    if rc_merge == 0 and verify_cmd:
+        verify_rc, verify_out = run_shell(verify_cmd, exec_dir)
+
+    push_rc = 0
+    push_out = ""
+    if rc_merge == 0 and verify_rc == 0 and args.push:
+        _, cur_branch, _ = run_git(["branch", "--show-current"], exec_dir)
+        target_branch = args.branch.strip() or cur_branch or "main"
+        push_rc, pout, perr = run_git(["push", "origin", target_branch], exec_dir, timeout=60)
+        push_out = "\n".join(x for x in (pout, perr) if x)
+
+    overall_rc = rc_merge if rc_merge != 0 else (verify_rc if verify_rc != 0 else push_rc)
+    _, head_sha, _ = run_git(["rev-parse", "--short", "HEAD"], exec_dir)
+    err_1line = ""
+    if overall_rc != 0:
+        raw_err = err_merge if rc_merge != 0 else (verify_out if verify_rc != 0 else push_out)
+        err_1line = (raw_err.splitlines()[0].strip() if raw_err else f"apply-bundle failed (exit {overall_rc})")[:200]
+
+    if overall_rc == 0:
+        (bridger_dir / "repo_map.md").write_text(
+            bridger_repo_map.generate_repo_map(workdir, project_name), encoding="utf-8"
+        )
+        if args.sync_drive:
+            bridger_repo_map.sync_context_to_drive(workdir, project_name)
+
+    if bridger_board is not None:
+        bridger_board.update_board(
+            workdir=exec_dir,
+            project_name=project_name,
+            task_name=args.task,
+            exit_code=overall_rc,
+            verify_passed=(verify_rc == 0),
+            error_1line=err_1line,
+            sync_drive=args.sync_drive,
+        )
+
+    duration_s = round(time.monotonic() - t0, 2)
+    append_progress(
+        bridger_dir,
+        {
+            "ts": utc_now_iso(),
+            "task": args.task,
+            "mode": "apply-bundle",
+            "worktree": active_worktree,
+            "checkpoint_ref": checkpoint_ref,
+            "exit_code": rc_merge,
+            "verify_exit": verify_rc if verify_cmd else 0,
+            "overall_exit": overall_rc,
+            "error_hash": compute_error_hash(err_1line) if err_1line else "",
+            "duration_s": duration_s,
+        },
+    )
+
+    lines = [
+        "### Bridger Apply-Bundle Summary",
+        f"- **HEAD:** `{head_sha or 'unknown'}` | **Duration:** `{duration_s}s` | **Overall Exit:** `{overall_rc}`",
+        f"- **Checkpoint:** `{checkpoint_ref or 'none'}` | **Worktree:** `{active_worktree or 'main'}`",
+        f"- **Merge Exit:** `{rc_merge}` | **Verify Exit:** `{verify_rc if verify_cmd else 'n/a'}` | **Push Exit:** `{push_rc if args.push else 'skipped'}`",
+    ]
+    if err_1line:
+        lines.append(f"- **Error:** `{err_1line}`")
+    if verify_out:
+        lines.append("\n### Verify Output\n```text\n" + verify_out[-1200:] + "\n```")
+    print("\n".join(lines))
     return overall_rc
 
 
@@ -575,6 +711,18 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p_st = sub.add_parser("status", help="Output JSON harness status")
     p_st.add_argument("--workdir", default=".")
 
+    p_ab = sub.add_parser("apply-bundle", help="Apply a 1-shot git bundle with checkpoint, verify, and BOARD.json update")
+    p_ab.add_argument("--workdir", required=True)
+    p_ab.add_argument("--bundle", required=True)
+    p_ab.add_argument("--project", default="")
+    p_ab.add_argument("--task", default="apply_bundle.md")
+    p_ab.add_argument("--branch", default="")
+    p_ab.add_argument("--worktree", default="")
+    p_ab.add_argument("--verify", default="")
+    p_ab.add_argument("--checkpoint", type=int, default=1)
+    p_ab.add_argument("--push", action="store_true")
+    p_ab.add_argument("--sync-drive", action="store_true")
+
     return parser.parse_args(argv)
 
 
@@ -598,6 +746,8 @@ def main(argv: list[str] | None = None) -> int:
         return 0 if ok else 1
     if args.command == "status":
         return cmd_status(args)
+    if args.command == "apply-bundle":
+        return cmd_apply_bundle(args)
     return 1
 
 

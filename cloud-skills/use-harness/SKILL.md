@@ -52,3 +52,9 @@ Turn a cloud chatbot session into an IDE-grade agentic harness (modeled on Claud
 
 - Never pass `# ALLOW_DANGEROUS: 1` unless the user explicitly approved a destructive command.
 - Always use `# WORKTREE: <unique_branch>` when fanning out parallel tasks (`spawn-subagents` / `spawn-mini-swarm`) against the same Git repo so workers never overwrite each other's files.
+
+## v2.1 Low-Token Workspace & Bundle Protocol
+
+- Start every task by checking `AntiGem_Bridge/workspaces/<project>/BOARD.json` (plus `context/<project>/repo_map.md` when needed) before opening full `outbox/` logs.
+- For multi-file Git edits, prefer Cloud-First iteration + 1-shot `# BUNDLE: bundles/<name>.bundle` under `# MODE: harness`.
+- When woken by a minimal 1-line Gmail ping, read the pointed `BOARD.json`, `runs/<task>.json` receipt, or `outbox/` file in Drive directly.

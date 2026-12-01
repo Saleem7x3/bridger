@@ -19,6 +19,9 @@ rclone mkdir gdrive:AntiGem_Bridge/inbox
 rclone mkdir gdrive:AntiGem_Bridge/running
 rclone mkdir gdrive:AntiGem_Bridge/outbox
 rclone mkdir gdrive:AntiGem_Bridge/chats
+rclone mkdir gdrive:AntiGem_Bridge/workspaces
+rclone mkdir gdrive:AntiGem_Bridge/bundles
+rclone mkdir gdrive:AntiGem_Bridge/context
 rclone mkdir gdrive:AntiGem_Bridge/bridger-setup
 ```
 
@@ -37,6 +40,8 @@ Edit `~/.antigem_bridge/.env`:
 - `REPLY_MODE=drive` *(default)* — Writes results to `AntiGem_Bridge/outbox/` only (no Gmail App Password needed).
 - `REPLY_MODE=email` — Sends results via Gmail (falls back to Drive `outbox/` if SMTP fails).
 - `REPLY_MODE=both` — Writes to `outbox/` and sends a Gmail notification.
+- `EMAIL_FORMAT=minimal` *(default)* — Sends only a tiny 1-line wake-up ping with Drive pointers (`outbox=`, `board=`, `receipt=`) so the cloud AI reads the relevant Drive file directly instead of receiving noisy email dumps. Set `EMAIL_FORMAT=verbose` for 25-line previews.
+- `OUTBOX_ARCHIVE_HOURS=24` *(default)* — Auto-archives `outbox/` files older than 24h into `outbox/archive/YYYY-MM-DD/`.
 - `ALERT_ON_ERROR=1` *(default)* — Whenever Gmail credentials are configured in `.env`, any non-zero task exit code automatically fires an `[AntiGem-Alert]` (or `[AntiGem-Alert:<chat_slug>]`) email even when `REPLY_MODE=drive` or `# NOTIFY: none`. Set `ALERT_ON_ERROR=0` to suppress error-alert emails.
 
 If using `email`, `both`, or `ALERT_ON_ERROR=1`, set `GMAIL_ADDRESS`, `GMAIL_APP_PASSWORD`, and optionally `GMAIL_TO_ADDRESS` (see `setup-gmail.md`).

@@ -25,7 +25,8 @@
 * **Works with the AI you already use:** Pair any Google Drive-connected cloud chatbot (Gemini, Claude, ChatGPT) with your favorite local coding CLI (Antigravity, Claude Code, Codex, OpenCode, or AntiGem)—and switch CLIs anytime.
 * **Zero servers, zero port forwarding, zero monthly VPS bills:** Everything syncs quietly through your own Google Drive. No tunnels, no webhooks, and no complex networking.
 * **Built-in safety nets while you're away:** Automatically saves a clean restore point before editing your code, blocks dangerous commands, and stops itself instead of burning tokens if it gets stuck repeating the same error.
-* **Works silently or notifies you automatically:** Start right away with quiet Google Drive replies (no email setup needed), or turn on Gmail notifications so your phone wakes up your cloud chat the instant a task finishes or hits a snag.
+* **Works silently or wakes your cloud chat with a 1-line ping:** Start right away with quiet Google Drive replies (no email setup needed), or turn on Gmail notifications—emails send only a tiny 1-line wake-up ping pointing straight to your project's live `BOARD.json` / receipt on Drive, keeping token usage ultra-low.
+* **Clean, fast shared workspace (`BOARD.json` + 24h auto-archive):** Each project keeps one tiny living state file plus compact JSON receipts, while old `outbox/` logs archive automatically every 24 hours so fresh chats stay fast.
 * **Run multiple tasks at once without file conflicts:** Kick off several jobs in parallel—each task stays safely isolated so nothing gets overwritten.
 * **Simple mobile control panel:** Check status and pick which cloud chat you want to message from a clean Target Chat dropdown right on your device.
 

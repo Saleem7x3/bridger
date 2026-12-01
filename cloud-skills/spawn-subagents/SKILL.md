@@ -35,3 +35,7 @@ Decompose a multi-step task with 2 to 4 independent subtasks into parallel subag
 - Never give two parallel subagents the same task filename, or their `inbox/` and `outbox/` files will collide.
 - Keep concurrent local branches at 2 to 3 at a time so they fit cleanly within `MAX_WORKERS=3` without straining mobile RAM.
 - Partition write access strictly—or use `# MODE: harness` with a unique `# WORKTREE: <branch>` per branch—so parallel branches never collide on the same working tree.
+
+## Low-Token Pass-by-Reference Receipts (v2.1)
+
+- Have each branch orient from `AntiGem_Bridge/workspaces/<project>/BOARD.json` and return only the compact 6-field JSON receipt (`ok`, `exit_code`, `sha`, `files_changed`, `verify_passed`, `error_1line`) from `workspaces/<project>/runs/<task>.json`—opening full `outbox/*_result.md` logs only when `ok: false`.

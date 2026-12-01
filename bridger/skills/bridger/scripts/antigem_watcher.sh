@@ -34,8 +34,10 @@ _load_env_defaults() {
       AGENT_BIN)     if [[ -z "${AGENT_BIN:-}" ]]; then AGENT_BIN="${val,,}"; fi ;;
       POLL_INTERVAL)    if [[ -z "${POLL_INTERVAL:-}" ]]; then POLL_INTERVAL="$val"; fi ;;
       MAX_WORKERS)      if [[ -z "${MAX_WORKERS:-}" ]]; then MAX_WORKERS="$val"; fi ;;
-      ALERT_ON_ERROR)   if [[ -z "${ALERT_ON_ERROR:-}" ]]; then ALERT_ON_ERROR="$val"; fi ;;
-      CHATS_SYNC_EVERY) if [[ -z "${CHATS_SYNC_EVERY:-}" ]]; then CHATS_SYNC_EVERY="$val"; fi ;;
+      ALERT_ON_ERROR)       if [[ -z "${ALERT_ON_ERROR:-}" ]]; then ALERT_ON_ERROR="$val"; fi ;;
+      CHATS_SYNC_EVERY)     if [[ -z "${CHATS_SYNC_EVERY:-}" ]]; then CHATS_SYNC_EVERY="$val"; fi ;;
+      EMAIL_FORMAT)         if [[ -z "${EMAIL_FORMAT:-}" ]]; then EMAIL_FORMAT="${val,,}"; fi ;;
+      OUTBOX_ARCHIVE_HOURS) if [[ -z "${OUTBOX_ARCHIVE_HOURS:-}" ]]; then OUTBOX_ARCHIVE_HOURS="$val"; fi ;;
     esac
   done < "$env_path"
 }
@@ -63,12 +65,23 @@ esac
 AGENT_BIN="${AGENT_BIN:-agy}"
 MAX_WORKERS="${MAX_WORKERS:-3}"
 ALERT_ON_ERROR="${ALERT_ON_ERROR:-1}"
+EMAIL_FORMAT="${EMAIL_FORMAT:-minimal}"
+EMAIL_FORMAT="${EMAIL_FORMAT,,}"
+case "$EMAIL_FORMAT" in
+  minimal|verbose) ;;
+  *) EMAIL_FORMAT="minimal" ;;
+esac
+OUTBOX_ARCHIVE_HOURS="${OUTBOX_ARCHIVE_HOURS:-24}"
+if ! [[ "$OUTBOX_ARCHIVE_HOURS" =~ ^[1-9][0-9]*$ ]]; then
+  OUTBOX_ARCHIVE_HOURS=24
+fi
 CHATS_SYNC_EVERY="${CHATS_SYNC_EVERY:-6}"
 SHOW_IN_UI="1"
 JARVIS_RUNNER="${JARVIS_RUNNER:-$LOCAL_DIR/jarvis_runner.py}"
 DIRECT_MCP_RUNNER="${DIRECT_MCP_RUNNER:-$LOCAL_DIR/direct_mcp_runner.py}"
 BRIDGER_HARNESS="${BRIDGER_HARNESS:-$LOCAL_DIR/bridger_harness.py}"
 BRIDGER_REPO_MAP="${BRIDGER_REPO_MAP:-$LOCAL_DIR/bridger_repo_map.py}"
+BRIDGER_BOARD="${BRIDGER_BOARD:-$LOCAL_DIR/bridger_board.py}"
 GMAIL_PUSH="${GMAIL_PUSH:-$LOCAL_DIR/gmail_push.py}"
 BRIDGER_UI_SERVER="${BRIDGER_UI_SERVER:-$LOCAL_DIR/bridger_ui_server.py}"
 BRIDGER_UI_PORT="${BRIDGER_UI_PORT:-8788}"
@@ -118,6 +131,7 @@ parse_task_file() {
   TASK_CHECKPOINT="1"
   TASK_WORKTREE=""
   TASK_ALLOW_DANGEROUS="0"
+  TASK_BUNDLE=""
   : > "$prompt_out_file"
 
   while IFS= read -r line || [[ -n "$line" ]]; do
@@ -159,6 +173,13 @@ parse_task_file() {
         TASK_ALLOW_DANGEROUS="${BASH_REMATCH[1]}"
         saw_header=1
         continue
+      elif [[ "$line" =~ ^#[[:space:]]*BUNDLE:[[:space:]]*(.+)$ ]]; then
+        trimmed="$(_trim_ws "${BASH_REMATCH[1]}")"
+        if [[ -n "$trimmed" ]]; then
+          TASK_BUNDLE="$trimmed"
+          saw_header=1
+          continue
+        fi
       elif [[ "$line" =~ ^#[[:space:]]*REPLY:[[:space:]]*(drive|email|both|DRIVE|EMAIL|BOTH)[[:space:]]*$ ]]; then
         TASK_REPLY="${BASH_REMATCH[1],,}"
         saw_reply=1
@@ -428,21 +449,31 @@ notify_task_email() {
       tag="AntiGem-Alert"
     fi
 
-    local preview
-    preview="$(printf '%s\n' "$output" | head -n 25)"
-    {
-      echo "Task: $base_name"
-      echo "Outbox: $REMOTE_NAME:$BRIDGE_ROOT/outbox/$outbox_file"
-      echo "Mode: $task_mode"
-      echo "Workspace: $task_project"
-      echo "Agent: $task_agent"
-      echo "Exit Code: $exit_code"
-      echo "Chat: ${task_chat:-n/a}"
-      echo "Hop: ${task_hop:-n/a}"
-      echo ""
-      echo "Output Preview (first 25 lines):"
-      echo "$preview"
-    } > "$summary_tmp"
+    local proj_slug task_stem
+    proj_slug="$(printf '%s' "$task_project" | tr -cs 'A-Za-z0-9_-' '_' | sed 's/^_//;s/_$//')"
+    [[ -n "$proj_slug" ]] || proj_slug="default"
+    task_stem="${base_name%.*}"
+    if [[ "$EMAIL_FORMAT" == "minimal" ]]; then
+      printf 'exit=%s | task=%s | outbox=outbox/%s | board=workspaces/%s/BOARD.json | receipt=workspaces/%s/runs/%s.json\n'         "$exit_code" "$base_name" "$outbox_file" "$proj_slug" "$proj_slug" "$task_stem" > "$summary_tmp"
+    else
+      local preview
+      preview="$(printf '%s\n' "$output" | head -n 25)"
+      {
+        echo "Task: $base_name"
+        echo "Outbox: $REMOTE_NAME:$BRIDGE_ROOT/outbox/$outbox_file"
+        echo "Board: $REMOTE_NAME:$BRIDGE_ROOT/workspaces/$proj_slug/BOARD.json"
+        echo "Receipt: $REMOTE_NAME:$BRIDGE_ROOT/workspaces/$proj_slug/runs/$task_stem.json"
+        echo "Mode: $task_mode"
+        echo "Workspace: $task_project"
+        echo "Agent: $task_agent"
+        echo "Exit Code: $exit_code"
+        echo "Chat: ${task_chat:-n/a}"
+        echo "Hop: ${task_hop:-n/a}"
+        echo ""
+        echo "Output Preview (first 25 lines):"
+        echo "$preview"
+      } > "$summary_tmp"
+    fi
 
     local gmail_args=(
       --tag "$tag"
@@ -610,6 +641,7 @@ process_task() {
   local task_checkpoint="$TASK_CHECKPOINT"
   local task_worktree="$TASK_WORKTREE"
   local task_allow_dangerous="$TASK_ALLOW_DANGEROUS"
+  local task_bundle="$TASK_BUNDLE"
   if [[ "$task_mode" == "harness" && "$TASK_AGENT_EXPLICIT" -eq 0 ]]; then
     task_agent="none"
   fi
@@ -689,8 +721,26 @@ process_task() {
       fi
       if [[ "$exit_code" -eq 0 ]]; then
         python3 "$HOME/.antigem_bridge/ui_activity_logger.py" start --task "$base_name" --mode "harness" >/dev/null 2>&1 || true
-        output="$(run_harness "$prompt_tmp" "$task_workdir" "$task_project" "$base_name" "$task_phase" "$task_agent" "$task_verify" "$task_checkpoint" "$task_worktree" "$task_allow_dangerous" 2>&1)"
-        exit_code=$?
+        if [[ -n "$task_bundle" ]]; then
+          local bundle_rel="$task_bundle"
+          [[ "$bundle_rel" == */* ]] || bundle_rel="bundles/$bundle_rel"
+          local bundle_tmp
+          bundle_tmp="$(mktemp "${TMPDIR:-/tmp}/bridger_bundle_XXXXXX.bundle")"
+          if rclone copyto "$REMOTE_NAME:$BRIDGE_ROOT/$bundle_rel" "$bundle_tmp" --quiet 2>&1; then
+            local ab_args=(apply-bundle --workdir "$task_workdir" --bundle "$bundle_tmp" --project "$task_project" --task "$base_name" --checkpoint "$task_checkpoint" --sync-drive)
+            [[ -n "$task_verify" ]] && ab_args+=(--verify "$task_verify")
+            [[ -n "$task_worktree" ]] && ab_args+=(--worktree "$task_worktree")
+            output="$(python3 "$BRIDGER_HARNESS" "${ab_args[@]}" 2>&1)"
+            exit_code=$?
+          else
+            output="[AntiGem Bridge] ERROR: Could not download bundle $REMOTE_NAME:$BRIDGE_ROOT/$bundle_rel"
+            exit_code=1
+          fi
+          rm -f "$bundle_tmp"
+        else
+          output="$(run_harness "$prompt_tmp" "$task_workdir" "$task_project" "$base_name" "$task_phase" "$task_agent" "$task_verify" "$task_checkpoint" "$task_worktree" "$task_allow_dangerous" 2>&1)"
+          exit_code=$?
+        fi
         ui_out_tmp="$(mktemp)"
         printf "%s" "$output" > "$ui_out_tmp"
         python3 "$HOME/.antigem_bridge/ui_activity_logger.py" finish --task "$base_name" --mode "harness" --exit-code "$exit_code" --input-file "$prompt_tmp" --output-file "$ui_out_tmp" >/dev/null 2>&1 || true
@@ -739,6 +789,14 @@ process_task() {
     echo "$output"
     echo '```'
   } > "$out_file"
+
+  if [[ "$task_mode" != "harness" && -f "$BRIDGER_BOARD" && -d "$task_workdir" ]]; then
+    local err_1l=""
+    if [[ "$exit_code" -ne 0 ]]; then
+      err_1l="$(printf '%s\n' "$output" | grep -m1 -E '(error:|ERROR|Traceback|fatal:|FAIL)' || printf '%s\n' "$output" | tail -n 1)"
+    fi
+    python3 "$BRIDGER_BOARD" update       --workdir "$task_workdir"       --project "$task_project"       --task "$base_name"       --exit-code "$exit_code"       --verify-passed "$( [[ "$exit_code" -eq 0 ]] && echo 1 || echo 0 )"       --error-1line "${err_1l:0:200}"       --sync-drive >/dev/null 2>&1 || true
+  fi
 
   rclone deletefile "$REMOTE_NAME:$BRIDGE_ROOT/running/$base_name" --quiet || true
   mv "$slot_file" "$LOCAL_DIR/done/$base_name"
@@ -822,16 +880,45 @@ sync_chats_from_drive() {
     --include "*.json" --quiet 2>/dev/null || true
 }
 
+archive_old_outbox() {
+  local cutoff_hours="${OUTBOX_ARCHIVE_HOURS:-24}"
+  local archive_day
+  archive_day="$(date -u +"%Y-%m-%d")"
+  local local_outbox="$LOCAL_DIR/outbox"
+  local local_archive="$local_outbox/archive/$archive_day"
+
+  if [[ -d "$local_outbox" ]]; then
+    local old_files=()
+    while IFS= read -r -d '' f; do
+      old_files+=("$f")
+    done < <(find "$local_outbox" -maxdepth 1 -type f -mmin "+$((cutoff_hours * 60))" -print0 2>/dev/null)
+    if [[ "${#old_files[@]}" -gt 0 ]]; then
+      mkdir -p "$local_archive"
+      for f in "${old_files[@]}"; do
+        mv "$f" "$local_archive/" 2>/dev/null || true
+      done
+    fi
+  fi
+
+  rclone move "$REMOTE_NAME:$BRIDGE_ROOT/outbox" "$REMOTE_NAME:$BRIDGE_ROOT/outbox/archive/$archive_day"     --max-depth 1 --min-age "${cutoff_hours}h" --exclude "archive/**" --quiet 2>/dev/null || true
+}
+
 if [[ "${ANTIGEM_WATCHER_SOURCE_ONLY:-0}" != "1" ]]; then
   ensure_ui_server
   sync_chats_from_drive
   echo "[AntiGem Bridge] Watching $REMOTE_NAME:$BRIDGE_ROOT/inbox every ${POLL_INTERVAL}s (agent: $AGENT_BIN, reply_mode: $REPLY_MODE, alert_on_error: $ALERT_ON_ERROR, max_workers: $MAX_WORKERS, chats_sync_every: $CHATS_SYNC_EVERY, show_in_ui: $SHOW_IN_UI, workspace: $WORKSPACE_DIR)"
 
   poll_cycle=0
+  last_archive_epoch=0
   while true; do
     poll_cycle=$((poll_cycle + 1))
     if (( poll_cycle % CHATS_SYNC_EVERY == 0 )); then
       sync_chats_from_drive
+    fi
+    now_epoch="$(date +%s)"
+    if (( now_epoch - last_archive_epoch >= 21600 )); then
+      archive_old_outbox
+      last_archive_epoch="$now_epoch"
     fi
 
     # Move new prompt files from Drive inbox/ to local inbox/

@@ -94,3 +94,9 @@ To make the current cloud chat selectable in the local Bridger Mini App's **Targ
 
 - Never upload task files or `chats/<chat_slug>.json` as `text/markdown` or Google Docs—`rclone` ignores Google Docs native files. Always upload raw bytes (`application/octet-stream`).
 - Never kill the `antigem-bridge` `tmux` session mid-task without a detached delay (e.g., `(sleep 15; ...) &`), or the watcher will terminate before uploading `outbox/`.
+
+## Hybrid Shared Workspace & Ultra-Minimal Email Wake-Ups (v2.1)
+
+- **Orient via `workspaces/<project>/BOARD.json` first (~200 tokens):** Check `AntiGem_Bridge/workspaces/<project>/BOARD.json` and `runs/<task>.json` (strict 6-field receipt: `ok`, `exit_code`, `sha`, `files_changed`, `verify_passed`, `error_1line`) before opening full `outbox/*_result.md` logs (open full `outbox/` only when `ok: false` or deeper detail is needed).
+- **Email wake-ups are minimal pointers only:** Under default `EMAIL_FORMAT=minimal`, `[AntiGem-Done]` / `[AntiGem-Alert]` emails contain only a 1-line wake-up ping (`exit=`, `task=`, `outbox=`, `board=`, `receipt=`). When woken by email, immediately read the referenced Drive file (`BOARD.json`, `runs/<task>.json`, or `outbox/`) just as you would in Drive-only mode.
+- **1-Shot Git Bundle Shipping (`# BUNDLE:`):** Upload a lossless `git bundle` to `AntiGem_Bridge/bundles/<name>.bundle` and queue `# MODE: harness` with `# BUNDLE: bundles/<name>.bundle` + `# VERIFY: <cmd>` to apply, checkpoint, verify, and update `BOARD.json` in one round-trip.
