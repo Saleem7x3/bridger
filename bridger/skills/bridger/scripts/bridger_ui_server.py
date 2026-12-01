@@ -844,6 +844,45 @@ class BridgerBackend:
                     continue
                 records.append(parsed)
 
+        # Merge recent completed tasks as incoming Gemini -> Device bubbles (two-way feed)
+        seen_ids = {r.get("id") for r in records if r.get("id")}
+        completed_tasks = [t for t in tasks if t.get("status") in ("ok", "error")]
+        completed_tasks.sort(key=lambda t: int(t.get("epoch_ms") or 0), reverse=True)
+        for t in completed_tasks[:40]:
+            t_chat = str(t.get("chat") or "").strip()
+            if chat and t_chat != chat:
+                continue
+            tid = f"task-infeed:{t['filename']}"
+            if tid in seen_ids:
+                continue
+            seen_ids.add(tid)
+            out_raw = str(t.get("output_raw") or "").strip()
+            preview_lines = [ln.strip() for ln in out_raw.splitlines() if ln.strip() and not ln.strip().startswith("```")]
+            summary = "\n".join(preview_lines[:6])[:480] if preview_lines else f"Task {t['filename']} finished (exit {t.get('exit_code')})."
+            records.append(
+                {
+                    "id": tid,
+                    "ts": t.get("timestamp_utc") or "",
+                    "epoch_ms": int(t.get("epoch_ms") or 0),
+                    "direction": "from_gemini",
+                    "source": "task_result",
+                    "sender": "Gemini → Device",
+                    "tag": f"{t.get('mode') or 'task'}:{t.get('agent') or 'none'}" if t.get("agent") not in ("", "none") else (t.get("mode") or "task"),
+                    "chat": t_chat,
+                    "project": str(t.get("project") or ""),
+                    "subject": t.get("title") or t["filename"],
+                    "message": summary,
+                    "ledger_raw": out_raw[:4000],
+                    "delivery": "drive",
+                    "drive_file": t.get("outbox_file") or "",
+                    "exit_code": t.get("exit_code"),
+                    "mode": t.get("mode") or "",
+                    "agent": t.get("agent") or "",
+                    "ok": t.get("status") == "ok",
+                    "status_detail": f"exit={t.get('exit_code')} • {t['filename']}",
+                }
+            )
+
         records.sort(key=lambda r: (int(r.get("epoch_ms") or 0), str(r.get("ts") or "")))
         if limit > 0 and len(records) > limit:
             records = records[-limit:]
@@ -1537,6 +1576,7 @@ class BridgerBackend:
                     "running": running,
                     "waiting_permissions": info.get("waiting_permissions"),
                     "can_reply": not running,
+                    "reply_mode": "jarvis",
                     "can_open": True,
                     "linked_task": (linked_task or {}).get("filename") or "",
                     "referenced_by": [rt["filename"] for rt in ref_tasks],
@@ -1610,7 +1650,8 @@ class BridgerBackend:
                     "project": task["project"],
                     "chat_slug": task["chat"],
                     "running": task["status"] in ("running", "queued"),
-                    "can_reply": False,
+                    "can_reply": True,
+                    "reply_mode": "queue_followup",
                     "can_open": False,
                 },
                 "bubbles": bubbles,
@@ -1682,7 +1723,8 @@ class BridgerBackend:
                     "project": "",
                     "chat_slug": slug,
                     "running": any(t["status"] == "running" for t in slug_tasks),
-                    "can_reply": False,
+                    "can_reply": True,
+                    "reply_mode": "send_to_gemini",
                     "can_open": False,
                 },
                 "bubbles": [b for _, b in events],
@@ -1715,6 +1757,66 @@ class BridgerBackend:
             return 200, {"ok": True, "chat_id": cid, "result": res}
         except Exception as exc:
             return 502, {"ok": False, "error": str(exc)}
+
+    def queue_agent_followup(self, thread_id: str, payload: dict) -> tuple[int, dict]:
+        if not thread_id.startswith("task:"):
+            return 400, {"ok": False, "error": "Queue follow-up is only supported for task: threads."}
+        raw_fname = thread_id[len("task:") :].strip()
+        if not raw_fname or "/" in raw_fname or "\\" in raw_fname or ".." in raw_fname:
+            return 400, {"ok": False, "error": "Invalid task thread_id."}
+
+        msg = str(payload.get("message") or "").strip()
+        if not msg:
+            return 400, {"ok": False, "error": "Follow-up message is required."}
+
+        tasks = self._scan_tasks()
+        parent = next((t for t in tasks if t["filename"] == raw_fname), None)
+
+        mode = str(payload.get("mode") or (parent.get("mode") if parent else "") or "agent").strip().lower()
+        if mode not in ("agent", "harness", "bash"):
+            return 400, {"ok": False, "error": f"Unsupported mode: {mode}"}
+
+        agent = str(payload.get("agent") or (parent.get("agent") if parent else "") or "agy").strip().lower()
+        if mode == "bash":
+            agent = "none"
+        elif agent not in ("agy", "claude", "codex", "opencode", "none"):
+            return 400, {"ok": False, "error": f"Unsupported agent: {agent}"}
+
+        project = str(payload.get("project") or (parent.get("project") if parent else "") or "").strip()
+        chat = str(payload.get("chat") or (parent.get("chat") if parent else "") or "").strip()
+        swarm = bool(payload.get("swarm", False))
+
+        headers = [f"# MODE: {mode}"]
+        if mode in ("agent", "harness") and agent and agent != "none":
+            headers.append(f"# AGENT: {agent}")
+        if project:
+            headers.append(f"# PROJECT: {project}")
+        if chat:
+            headers.append(f"# CHAT: {chat}")
+        if mode == "harness":
+            headers.append("# CHECKPOINT: 1")
+        if swarm:
+            headers.append("# SWARM: 1")
+
+        task_content = "\n".join(headers) + "\n\n" + f"Follow-up to `{raw_fname}`:\n\n{msg}\n"
+        inbox_dir = self.bridge_dir / "inbox"
+        inbox_dir.mkdir(parents=True, exist_ok=True)
+        stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+        safe_stem = re.sub(r"[^a-zA-Z0-9._-]+", "_", Path(raw_fname).stem)[:32] or "task"
+        new_fname = f"followup_{stamp}_{safe_stem}.md"
+        target_path = inbox_dir / new_fname
+        target_path.write_text(task_content, encoding="utf-8")
+
+        return 200, {
+            "ok": True,
+            "filename": new_fname,
+            "path": str(target_path),
+            "mode": mode,
+            "agent": agent,
+            "project": project,
+            "chat": chat,
+            "swarm": swarm,
+        }
 
     def open_agent_chat(self, thread_id: str) -> tuple[int, dict]:
         if not thread_id.startswith("jarvis:"):
@@ -1960,7 +2062,7 @@ def make_handler(backend: BridgerBackend) -> type[BaseHTTPRequestHandler]:
                         {
                             "ok": True,
                             "service": "bridger_ui_server",
-                            "version": "2.1.0",
+                            "version": "2.2.0",
                             "pid": os.getpid(),
                             "time_utc": _utc_iso(),
                         },
@@ -2042,6 +2144,12 @@ def make_handler(backend: BridgerBackend) -> type[BaseHTTPRequestHandler]:
                 if path.startswith("/api/agent-chats/") and path.endswith("/send"):
                     thread_id = urllib.parse.unquote(path[len("/api/agent-chats/") : -len("/send")])
                     code, data = backend.send_to_agent_chat(thread_id, payload)
+                    self._send_json(code, data)
+                    return
+
+                if path.startswith("/api/agent-chats/") and path.endswith("/queue-followup"):
+                    thread_id = urllib.parse.unquote(path[len("/api/agent-chats/") : -len("/queue-followup")])
+                    code, data = backend.queue_agent_followup(thread_id, payload)
                     self._send_json(code, data)
                     return
 

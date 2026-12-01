@@ -35,6 +35,11 @@ try:
 except ImportError:
     bridger_board = None  # type: ignore[assignment]
 
+try:
+    import bridger_ledger  # noqa: E402
+except ImportError:
+    bridger_ledger = None  # type: ignore[assignment]
+
 DOOM_LOOP_EXIT_CODE = 86
 DANGEROUS_CMD_EXIT_CODE = 126
 MAX_COMPACT_TAIL_LINES = 40
@@ -276,13 +281,18 @@ def load_hooks(bridger_dir: Path) -> dict[str, str]:
     return {}
 
 
-def build_cli_prompt(body: str, exec_dir: Path, phase: str) -> str:
+def build_cli_prompt(body: str, exec_dir: Path, phase: str, swarm: bool = False) -> str:
     header_parts = [
         "[Bridger Harness Context]",
         f"- Workspace: {exec_dir}",
         f"- Phase: {phase.upper()}",
         "- Reference `.bridger/repo_map.md`, `.bridger/state.json`, and `.bridger/decisions.md` before editing.",
+        "- AUTONOMOUS SUBAGENT CONTRACT: Run all needed inspection, edits, retries, and verification commands inside your own session. Return a concise final summary of commands executed, files changed, and final outcome (no verbose thinking dumps).",
     ]
+    if swarm:
+        header_parts.append(
+            "- SWARM MODE ENABLED: Decompose independent sub-tasks and spawn parallel internal subagents/workers inside this isolated workspace, then verify and synthesize their combined result."
+        )
     if phase == "plan":
         header_parts.append("- PLAN MODE (READ-ONLY): Do NOT modify tracked files. Produce a concise implementation plan and diff outline.")
     else:
@@ -413,11 +423,13 @@ def cmd_run(args: argparse.Namespace) -> int:
     if not repo_map_path.is_file():
         repo_map_path.write_text(bridger_repo_map.generate_repo_map(workdir, project_name), encoding="utf-8")
 
+    swarm = bool(getattr(args, "swarm", False))
+
     # Execute main task
     if agent == "none":
         main_rc, main_out = run_shell(body, exec_dir)
     else:
-        wrapped_prompt = build_cli_prompt(body, exec_dir, phase)
+        wrapped_prompt = build_cli_prompt(body, exec_dir, phase, swarm=swarm)
         main_rc, main_out = run_cli_agent(
             agent, wrapped_prompt, exec_dir, args.task, project_name, args.jarvis_runner
         )
@@ -497,7 +509,30 @@ def cmd_run(args: argparse.Namespace) -> int:
         if args.sync_drive:
             bridger_repo_map.sync_context_to_drive(workdir, project_name)
 
-    # Write 6-field receipt and update BOARD.json
+    # Build <thinking>-stripped Execution Ledger & archive raw log under ~/.antigem_bridge/logs/raw/
+    ledger_info = None
+    commands_count = None
+    if bridger_ledger is not None:
+        raw_bridge_dir = Path(os.environ.get("LOCAL_BRIDGE_DIR", os.path.expanduser("~/.antigem_bridge")))
+        try:
+            bridger_ledger.archive_raw_log(full_log, args.task, raw_bridge_dir / "logs" / "raw")
+        except OSError:
+            pass
+        ledger_info = bridger_ledger.build_execution_ledger(
+            main_out,
+            agent=agent,
+            mode="harness",
+            exit_code=overall_rc,
+            verify_cmd=verify_cmd,
+            verify_exit=verify_rc if verify_cmd else 0,
+            diff_stat=diff_stat,
+            raw_log_path=str(raw_log_file),
+            swarm=swarm,
+            max_final_chars=MAX_COMPACT_CHARS,
+        )
+        commands_count = ledger_info.get("commands_count")
+
+    # Write receipt and update BOARD.json
     if bridger_board is not None:
         err_1line = error_block.splitlines()[0].strip()[:200] if error_block else ""
         bridger_board.update_board(
@@ -508,18 +543,19 @@ def cmd_run(args: argparse.Namespace) -> int:
             verify_passed=(verify_rc == 0 and reg_rc == 0),
             error_1line=err_1line,
             sync_drive=args.sync_drive,
+            commands_count=commands_count,
+            mode="harness",
+            agent=agent,
         )
 
     # Emit compact structured report to stdout (captured into Drive outbox/)
     out_lines = [
         "### Bridger Harness Summary",
-        f"- **Phase:** `{phase}` | **Agent:** `{agent}` | **Duration:** `{duration_s}s`",
+        f"- **Phase:** `{phase}` | **Agent:** `{agent}` | **Swarm:** `{'on' if swarm else 'off'}` | **Duration:** `{duration_s}s`",
         f"- **Main Exit:** `{main_rc}` | **Verify Exit:** `{verify_rc if verify_cmd else 'n/a'}` | **Overall Exit:** `{overall_rc}`",
         f"- **Checkpoint:** `{checkpoint_ref or 'none'}` | **Worktree:** `{active_worktree or 'main'}`",
         f"- **Raw Log (on-device):** `{raw_log_file}`",
     ]
-    if diff_stat:
-        out_lines.append("\n### Diff Stat\n```text\n" + diff_stat[:800] + "\n```")
     if doom_tripped:
         out_lines.append(
             f"\n### DOOM LOOP TRIPPED ({doom_streak} identical consecutive failures, hash `{error_hash}`)\n"
@@ -529,11 +565,19 @@ def cmd_run(args: argparse.Namespace) -> int:
     if error_block:
         out_lines.append("\n### First Error Block\n```text\n" + error_block[:1200] + "\n```")
 
-    tail_lines = full_log.strip().splitlines()[-MAX_COMPACT_TAIL_LINES:]
-    tail_text = "\n".join(tail_lines)
-    if len(tail_text) > MAX_COMPACT_CHARS:
-        tail_text = tail_text[-MAX_COMPACT_CHARS:]
-    out_lines.append("\n### Compact Output Tail\n```text\n" + tail_text + "\n```")
+    if ledger_info is not None:
+        out_lines.append("\n" + ledger_info["markdown"])
+        if verify_cmd and verify_out.strip():
+            v_tail = verify_out.strip()[-1000:]
+            out_lines.append("\n### Verify Output\n```text\n" + v_tail + "\n```")
+    else:
+        if diff_stat:
+            out_lines.append("\n### Diff Stat\n```text\n" + diff_stat[:800] + "\n```")
+        tail_lines = full_log.strip().splitlines()[-MAX_COMPACT_TAIL_LINES:]
+        tail_text = "\n".join(tail_lines)
+        if len(tail_text) > MAX_COMPACT_CHARS:
+            tail_text = tail_text[-MAX_COMPACT_CHARS:]
+        out_lines.append("\n### Compact Output Tail\n```text\n" + tail_text + "\n```")
 
     print("\n".join(out_lines))
     return overall_rc
@@ -693,6 +737,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p_run.add_argument("--verify", default="")
     p_run.add_argument("--checkpoint", type=int, default=1)
     p_run.add_argument("--worktree", default="")
+    p_run.add_argument("--swarm", action="store_true")
     p_run.add_argument("--allow-dangerous", action="store_true")
     p_run.add_argument("--jarvis-runner", default=os.path.expanduser("~/.antigem_bridge/jarvis_runner.py"))
     p_run.add_argument("--sync-drive", action="store_true")

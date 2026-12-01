@@ -108,10 +108,14 @@ def build_receipt(
     files_changed: list[str],
     verify_passed: bool,
     error_1line: str = "",
+    *,
+    commands_count: int | None = None,
+    mode: str = "",
+    agent: str = "",
 ) -> dict:
     clean_err = " ".join((error_1line or "").splitlines()).strip()[:200]
     ok = (exit_code == 0) and bool(verify_passed)
-    return {
+    rec: dict = {
         "ok": ok,
         "exit_code": int(exit_code),
         "sha": sha,
@@ -119,6 +123,13 @@ def build_receipt(
         "verify_passed": bool(verify_passed),
         "error_1line": "" if ok else clean_err,
     }
+    if commands_count is not None:
+        rec["commands_count"] = int(commands_count)
+    if mode:
+        rec["mode"] = str(mode)
+    if agent:
+        rec["agent"] = str(agent)
+    return rec
 
 
 def sync_workspace_to_drive(
@@ -176,6 +187,9 @@ def update_board(
     sync_drive: bool = False,
     remote_name: str = "gdrive",
     bridge_root: str = "AntiGem_Bridge",
+    commands_count: int | None = None,
+    mode: str = "",
+    agent: str = "",
 ) -> tuple[dict, dict]:
     """Write runs/<task>.json receipt and atomically update BOARD.json under flock."""
     workdir = workdir.resolve()
@@ -200,6 +214,9 @@ def update_board(
         files_changed=files_changed,
         verify_passed=verify_passed,
         error_1line=error_1line,
+        commands_count=commands_count,
+        mode=mode,
+        agent=agent,
     )
     _atomic_write_json(bridger_dir / receipt_rel, receipt)
 
@@ -266,6 +283,9 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         p.add_argument("--verify-passed", type=int, default=1)
         p.add_argument("--error-1line", default="")
         p.add_argument("--next-step", default="")
+        p.add_argument("--commands-count", type=int, default=None)
+        p.add_argument("--mode", default="")
+        p.add_argument("--agent", default="")
         p.add_argument("--sync-drive", action="store_true")
         p.add_argument("--remote", default=os.environ.get("RCLONE_REMOTE", "gdrive"))
         p.add_argument("--drive-dir", default=os.environ.get("DRIVE_BRIDGE_DIR", "AntiGem_Bridge"))
@@ -292,6 +312,9 @@ def main(argv: list[str] | None = None) -> int:
             error_1line=args.error_1line,
             next_step=args.next_step,
             sync_drive=args.sync_drive,
+            commands_count=args.commands_count,
+            mode=args.mode,
+            agent=args.agent,
             remote_name=args.remote,
             bridge_root=args.drive_dir,
         )

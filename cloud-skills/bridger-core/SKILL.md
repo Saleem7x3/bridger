@@ -100,3 +100,8 @@ To make the current cloud chat selectable in the local Bridger Mini App's **Targ
 - **Orient via `workspaces/<project>/BOARD.json` first (~200 tokens):** Check `AntiGem_Bridge/workspaces/<project>/BOARD.json` and `runs/<task>.json` (strict 6-field receipt: `ok`, `exit_code`, `sha`, `files_changed`, `verify_passed`, `error_1line`) before opening full `outbox/*_result.md` logs (open full `outbox/` only when `ok: false` or deeper detail is needed).
 - **Email wake-ups are minimal pointers only:** Under default `EMAIL_FORMAT=minimal`, `[AntiGem-Done]` / `[AntiGem-Alert]` emails contain only a 1-line wake-up ping (`exit=`, `task=`, `outbox=`, `board=`, `receipt=`). When woken by email, immediately read the referenced Drive file (`BOARD.json`, `runs/<task>.json`, or `outbox/`) just as you would in Drive-only mode.
 - **1-Shot Git Bundle Shipping (`# BUNDLE:`):** Upload a lossless `git bundle` to `AntiGem_Bridge/bundles/<name>.bundle` and queue `# MODE: harness` with `# BUNDLE: bundles/<name>.bundle` + `# VERIFY: <cmd>` to apply, checkpoint, verify, and update `BOARD.json` in one round-trip.
+
+## Bridger v2.2 Context-Offloading Defaults
+- Prefer **Agent-Subagent** delegation (`# MODE: agent` or `# MODE: harness` + `# AGENT: agy|claude|codex|opencode`) wrapped in `invoke_subagent` for multi-step local tasks instead of synchronous $N$-turn bash/harness loops.
+- Pass `# SWARM: 1` with `# WORKTREE: <branch>` when delegating multi-subtask work to local agent swarms.
+- All agent/harness outputs pass through `bridger_ledger.py`, stripping `<thinking>`/`<thought>` blocks and ANSI noise while archiving full raw logs under `~/.antigem_bridge/logs/raw/`.

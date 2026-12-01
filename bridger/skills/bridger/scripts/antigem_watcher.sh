@@ -82,6 +82,7 @@ DIRECT_MCP_RUNNER="${DIRECT_MCP_RUNNER:-$LOCAL_DIR/direct_mcp_runner.py}"
 BRIDGER_HARNESS="${BRIDGER_HARNESS:-$LOCAL_DIR/bridger_harness.py}"
 BRIDGER_REPO_MAP="${BRIDGER_REPO_MAP:-$LOCAL_DIR/bridger_repo_map.py}"
 BRIDGER_BOARD="${BRIDGER_BOARD:-$LOCAL_DIR/bridger_board.py}"
+BRIDGER_LEDGER="${BRIDGER_LEDGER:-$LOCAL_DIR/bridger_ledger.py}"
 GMAIL_PUSH="${GMAIL_PUSH:-$LOCAL_DIR/gmail_push.py}"
 BRIDGER_UI_SERVER="${BRIDGER_UI_SERVER:-$LOCAL_DIR/bridger_ui_server.py}"
 BRIDGER_UI_PORT="${BRIDGER_UI_PORT:-8788}"
@@ -96,7 +97,7 @@ if ! [[ "$CHATS_SYNC_EVERY" =~ ^[1-9][0-9]*$ ]]; then
   CHATS_SYNC_EVERY=6
 fi
 
-mkdir -p "$LOCAL_DIR/inbox" "$LOCAL_DIR/processing" "$LOCAL_DIR/done" "$LOCAL_DIR/outbox" "$LOCAL_DIR/batches" "$LOCAL_DIR/chats"
+mkdir -p "$LOCAL_DIR/inbox" "$LOCAL_DIR/processing" "$LOCAL_DIR/done" "$LOCAL_DIR/outbox" "$LOCAL_DIR/batches" "$LOCAL_DIR/chats" "$LOCAL_DIR/logs/raw"
 
 _trim_ws() {
   local s="$1"
@@ -131,6 +132,7 @@ parse_task_file() {
   TASK_CHECKPOINT="1"
   TASK_WORKTREE=""
   TASK_ALLOW_DANGEROUS="0"
+  TASK_SWARM="0"
   TASK_BUNDLE=""
   : > "$prompt_out_file"
 
@@ -171,6 +173,10 @@ parse_task_file() {
         continue
       elif [[ "$line" =~ ^#[[:space:]]*ALLOW_DANGEROUS:[[:space:]]*(0|1)[[:space:]]*$ ]]; then
         TASK_ALLOW_DANGEROUS="${BASH_REMATCH[1]}"
+        saw_header=1
+        continue
+      elif [[ "$line" =~ ^#[[:space:]]*SWARM:[[:space:]]*(0|1)[[:space:]]*$ ]]; then
+        TASK_SWARM="${BASH_REMATCH[1]}"
         saw_header=1
         continue
       elif [[ "$line" =~ ^#[[:space:]]*BUNDLE:[[:space:]]*(.+)$ ]]; then
@@ -369,6 +375,7 @@ run_harness() {
   local task_checkpoint="$8"
   local task_worktree="$9"
   local allow_dangerous="${10:-0}"
+  local task_swarm="${11:-0}"
   if [[ ! -f "$BRIDGER_HARNESS" ]]; then
     echo "[AntiGem Bridge] ERROR: Harness runner not found at $BRIDGER_HARNESS" >&2
     return 1
@@ -393,6 +400,9 @@ run_harness() {
   fi
   if [[ "$allow_dangerous" == "1" ]]; then
     h_args+=(--allow-dangerous)
+  fi
+  if [[ "$task_swarm" == "1" ]]; then
+    h_args+=(--swarm)
   fi
   python3 "$BRIDGER_HARNESS" "${h_args[@]}"
 }
@@ -641,6 +651,7 @@ process_task() {
   local task_checkpoint="$TASK_CHECKPOINT"
   local task_worktree="$TASK_WORKTREE"
   local task_allow_dangerous="$TASK_ALLOW_DANGEROUS"
+  local task_swarm="$TASK_SWARM"
   local task_bundle="$TASK_BUNDLE"
   if [[ "$task_mode" == "harness" && "$TASK_AGENT_EXPLICIT" -eq 0 ]]; then
     task_agent="none"
@@ -738,7 +749,7 @@ process_task() {
           fi
           rm -f "$bundle_tmp"
         else
-          output="$(run_harness "$prompt_tmp" "$task_workdir" "$task_project" "$base_name" "$task_phase" "$task_agent" "$task_verify" "$task_checkpoint" "$task_worktree" "$task_allow_dangerous" 2>&1)"
+          output="$(run_harness "$prompt_tmp" "$task_workdir" "$task_project" "$base_name" "$task_phase" "$task_agent" "$task_verify" "$task_checkpoint" "$task_worktree" "$task_allow_dangerous" "$task_swarm" 2>&1)"
           exit_code=$?
         fi
         ui_out_tmp="$(mktemp)"
@@ -759,8 +770,31 @@ process_task() {
           echo "[$stamp] Warning: --ensure-project failed ($ensure_out); continuing with $task_project for IDE fallback" >&2
         fi
       fi
+      if [[ "$task_swarm" == "1" ]]; then
+        local swarm_tmp
+        swarm_tmp="$(mktemp)"
+        {
+          echo "[Bridger Swarm Directive]"
+          echo "Decompose independent sub-tasks and spawn parallel internal subagents/workers where supported, verify all changes, and return a concise summary of commands executed, files changed, and final outcome (no verbose thinking dumps)."
+          echo ""
+          cat "$prompt_tmp"
+        } > "$swarm_tmp"
+        mv "$swarm_tmp" "$prompt_tmp"
+      fi
       output="$(run_agent "$task_agent" "$prompt_tmp" "$base_name" "$task_project" "$task_workdir" 2>&1)"
       exit_code=$?
+      if [[ -f "$BRIDGER_LEDGER" ]]; then
+        local ledger_in_tmp
+        ledger_in_tmp="$(mktemp)"
+        printf '%s' "$output" > "$ledger_in_tmp"
+        local ledger_args=(compact --input-file "$ledger_in_tmp" --task "$base_name" --mode "agent" --agent "$task_agent" --exit-code "$exit_code" --raw-logs-dir "$LOCAL_DIR/logs/raw")
+        [[ "$task_swarm" == "1" ]] && ledger_args+=(--swarm)
+        local compacted=""
+        if compacted="$(python3 "$BRIDGER_LEDGER" "${ledger_args[@]}" 2>/dev/null)" && [[ -n "$compacted" ]]; then
+          output="$compacted"
+        fi
+        rm -f "$ledger_in_tmp"
+      fi
       ;;
   esac
   set -e
@@ -795,7 +829,7 @@ process_task() {
     if [[ "$exit_code" -ne 0 ]]; then
       err_1l="$(printf '%s\n' "$output" | grep -m1 -E '(error:|ERROR|Traceback|fatal:|FAIL)' || printf '%s\n' "$output" | tail -n 1)"
     fi
-    python3 "$BRIDGER_BOARD" update       --workdir "$task_workdir"       --project "$task_project"       --task "$base_name"       --exit-code "$exit_code"       --verify-passed "$( [[ "$exit_code" -eq 0 ]] && echo 1 || echo 0 )"       --error-1line "${err_1l:0:200}"       --sync-drive >/dev/null 2>&1 || true
+    python3 "$BRIDGER_BOARD" update       --workdir "$task_workdir"       --project "$task_project"       --task "$base_name"       --exit-code "$exit_code"       --verify-passed "$( [[ "$exit_code" -eq 0 ]] && echo 1 || echo 0 )"       --error-1line "${err_1l:0:200}"       --mode "$task_mode"       --agent "$display_agent"       --sync-drive >/dev/null 2>&1 || true
   fi
 
   rclone deletefile "$REMOTE_NAME:$BRIDGE_ROOT/running/$base_name" --quiet || true

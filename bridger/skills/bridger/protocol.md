@@ -30,3 +30,23 @@ Drop `.md` or `.txt` files into `gdrive:AntiGem_Bridge/inbox/`. Optional header 
 - **6-Field Pass-by-Reference Receipt (`workspaces/<project>/runs/<task>.json`):** Strict 6 keys (`ok`, `exit_code`, `sha`, `files_changed`, `verify_passed`, `error_1line`) passed between cloud subagents/swarms.
 - **Ultra-Minimal Email Wake-Up (`EMAIL_FORMAT=minimal`, default):** Gmail notifications send only a single compact wake-up line (`exit=<code> | task=<name> | outbox=outbox/<file> | board=workspaces/<proj>/BOARD.json | receipt=workspaces/<proj>/runs/<stem>.json`). The cloud agent then reads the relevant Drive location (`BOARD.json`, `runs/<stem>.json`, or `outbox/`) just as it would in Drive-only mode. Set `EMAIL_FORMAT=verbose` in `.env` for 25-line inline previews.
 - **24h Auto-Archive:** Every 6 hours, `antigem_watcher.sh` moves `outbox/` files older than `OUTBOX_ARCHIVE_HOURS` (default `24`) into `outbox/archive/YYYY-MM-DD/`.
+
+---
+
+## Bridger v2.2 — Agent-First Context Offloading & Execution Ledger
+
+To avoid $O(N^2)$ context bloat in the main cloud session from synchronous $N$-turn harness loops, Bridger v2.2 shifts the default workflow to **Agent-Subagent** and **Agent-Subagents-Swarm** delegation:
+
+1. **Default — Agent-Subagent Delegation:**
+   - For multi-step local tasks, delegate to a local agent (`# MODE: agent` or `# MODE: harness` with `# AGENT: agy|claude|codex|opencode`) wrapped in an async cloud subagent (`invoke_subagent`) or woken via `EMAIL_FORMAT=minimal` 1-line email pings.
+   - The local agent executes all $N$ commands, retries, and tool calls inside its own temporary context window.
+   - Reserve `# MODE: harness` (without `# AGENT:`) strictly for **1-shot atomic operations** (applying a Cloud-First `# BUNDLE:`, refreshing `repo_map.md`, or a single verify/rollback).
+2. **Swarm Header (`# SWARM: 1`):**
+   - Pass `# SWARM: 1` alongside `# WORKTREE: <branch>` and `# AGENT: agy|claude|opencode|codex` to inject a Swarm Directive instructing the local agent to decompose independent sub-tasks into parallel internal subagents inside that isolated worktree.
+3. **`<thinking>`-Stripped Execution Ledger (`bridger_ledger.py`):**
+   - Raw output from local agents is archived locally under `~/.antigem_bridge/logs/raw/<ts>_<task>.log`.
+   - `outbox/<task>_result.md` receives a compressed **Execution Ledger** with `<thinking>`/`<thought>`/`<reasoning>` blocks and ANSI/spinner noise stripped, containing only:
+     - **Commands & Tool Calls** executed
+     - **Files Changed** (`git diff --stat`)
+     - **Verify Gate** status (`PASS`/`FAIL`)
+     - **Final Output (thinking stripped)**
