@@ -1,139 +1,97 @@
-# Bridger — Use Gemini Neon model in Agentic CLIs like Claude Code & Antigravity🔥
+# Bridger — Turn Any Cloud Chatbot into a Local Autonomous Agent
 
-Turn Any Cloud Chatbot into a Local Autonomous Agent (Like Hermes / OpenClaw)
-
-**You type a prompt in Gemini, Claude, or ChatGPT—and your phone/PC does the work.**
+**Type a prompt in Gemini, Claude, or ChatGPT—and your phone or PC actually does the work.**
 
 > [!TIP]
-> **Highlight:** Through Bridger, you can use the **Neon** model in **Antigravity**—letting it drive your local workspaces, terminal, and tools seamlessly.
-
-**Bridger** connects any Drive-connected cloud AI chatbot (**Gemini, Claude, ChatGPT**, etc.) with local agentic CLIs (**Antigravity, Claude Code, Codex, OpenCode, AntiGem**) and your phone's built-in tools. **No VPS, no port forwarding, no webhooks—just Google Drive.**
-
-You do **not** need to memorize terminal commands or manually run `pip install` steps—both your local CLI and your cloud AI can self-configure from this repository in two pastes.
+> **Highlight:** Use frontier cloud models (including **Gemini Neon**) to drive **Antigravity, Claude Code, Codex, OpenCode, and AntiGem** right on your device—with **no VPS, no port forwarding, and no webhooks. Just Google Drive.**
 
 ---
 
-## 2-Paste Dual-End Setup (Local CLI + Cloud AI)
-
-Get both ends connected automatically without hand-editing configs or copying folder IDs:
-
-1. **Paste 1 — Local CLI (AntiGem / Termux / Desktop CLI):**
-   Paste `https://github.com/Saleem7x3/bridger` into AntiGem, Claude Code, Codex, or OpenCode and ask it to follow [`SETUP_LOCAL.md`](SETUP_LOCAL.md).
-   - Asks your default CLI (`agy`, `claude`, `codex`, `opencode`) and reply mode (`drive`, `email`, `both`).
-   - Installs scripts into `~/.antigem_bridge/`, enables `ALERT_ON_ERROR=1` (automatic `[AntiGem-Alert]` emails on any non-zero exit when Gmail is configured), and appends the global error/completion reporting rule to `GEMINI.md` / `CLAUDE.md`.
-   - Connects `rclone` (`gdrive:`) and mirrors `cloud-skills/` + `SETUP_CLOUD.md` into `gdrive:AntiGem_Bridge/bridger-setup/`.
-   - Starts the background watcher and local Mini App UI server (`http://127.0.0.1:8788`, featuring `GET /api/chats` and a live **Target Chat** dropdown).
-
-2. **Paste 2 — Cloud AI (Gemini / Claude / ChatGPT):**
-   Paste `https://github.com/Saleem7x3/bridger` into your cloud AI and ask it to follow [`SETUP_CLOUD.md`](SETUP_CLOUD.md).
-   - **GitHub-blocked cloud AI fallback:** Just say *"Read `AntiGem_Bridge/bridger-setup/SETUP_CLOUD.md` from my Google Drive and set up Bridger."*
-   - Automatically discovers your own `AntiGem_Bridge` Drive folder IDs (zero hardcoded personal IDs).
-   - Saves the 4 generalized cloud skill packs from [`cloud-skills/`](cloud-skills/) (`bridger-core`, `spawn-subagents`, `spawn-mini-swarm`, `android-dev`).
-   - Registers the chat in `AntiGem_Bridge/chats/<chat_slug>.json` so it appears automatically in the Bridger Mini App's **Target Chat** dropdown.
-
----
-
-## Step-by-Step Setup Guide (AntiGem Plugin UI)
-
-*(The steps below use **Gemini** as the primary example, and the same workflow works with **Claude**, **ChatGPT**, or any other cloud AI connected to Google Drive.)*
-
-### Step 1: Add the Bridger Plugin in AntiGem
-
-1. Open the **AntiGem** app on your phone.
-2. Go to **Settings → Custom AntiGem Plugins → Repositories**.
-3. Paste this repository address and add it:
-   ```text
-   Saleem7x3/bridger
-   ```
-   *(You can also paste the full link: `https://github.com/Saleem7x3/bridger`)*
-4. Find **Bridger** in the list and tap **Install**.
-
----
-
-### Step 2: Ask AntiGem to Set It Up (Choose Your CLI & Reply Mode)
-
-Instead of typing setup commands yourself, let AntiGem's built-in agent do the heavy lifting:
-
-1. Open a new chat in AntiGem.
-2. Select the Bridger skill by typing `/plu:bridger:bridger` (or simply paste `https://github.com/Saleem7x3/bridger` into the chat).
-3. Tell AntiGem your preferences in plain English, for example:
-   > *"Please set up the Bridger plugin for me step by step using Claude Code as my default CLI and Drive-only replies. Pause whenever you need me to sign in or approve something."*
-
-AntiGem will configure:
-* **Your default local CLI** — **Antigravity (`agy`)**, **Claude Code (`claude`)**, **Codex (`codex`)**, or **OpenCode (`opencode`)** (and you can still switch per task anytime).
-* **Your reply mode (`REPLY_MODE`)**:
-  * **Google Drive only (`drive`, default):** Results are saved straight to `AntiGem_Bridge/outbox/` — works out of the box with **zero Gmail setup**.
-  * **Gmail (`email`):** Sends results directly to your inbox (automatically falls back to Drive if Gmail isn't reachable).
-  * **Both (`both`):** Saves full output to Drive `outbox/` and sends a Gmail push notification.
-* **Automatic error alerts (`ALERT_ON_ERROR=1`, default):** Whenever Gmail credentials are present in `.env`, any non-zero exit code automatically fires an `[AntiGem-Alert]` (or `[AntiGem-Alert:<chat_slug>]`) email even in Drive-only mode.
-
-You can toggle reply mode or switch CLIs anytime simply by telling AntiGem (e.g., *"Switch Bridger to both Drive and Email replies"* or *"Use OpenCode as my default Bridger CLI"*).
-
----
-
-### Step 3: Sign In to Google Drive (Important!)
-
-During setup, AntiGem will ask you to connect **Google Drive** so Bridger can create and watch your `AntiGem_Bridge` folder (`inbox/`, `running/`, `outbox/`, `chats/`, and `bridger-setup/`).
-
-* **What to expect:** A Google sign-in link will open in your browser (`rclone config` OAuth). Sign in and tap **Allow** to connect your Drive—this browser sign-in (plus Step 4 below if you enable Gmail) is the only manual browser step; creating folders and mirroring files are handled automatically.
-* **Tip — Automate browser steps with a Browser MCP:** If your local CLI has a **Browser MCP** enabled (such as AntiGem's built-in Browser MCP, Playwright MCP, or Chrome DevTools MCP), pasting this repo lets the agent open the `rclone` OAuth URL and walk through the browser clicks automatically, pausing only if Google asks for your password or 2FA.
-* **Important — Use the same Google account:** Make sure you sign in with the **exact same Google account** connected to your cloud AI (Gemini, Claude, or ChatGPT).
-  * *Why this matters:* If you connect a different Google account and share the `AntiGem_Bridge` folder between two accounts, Google Drive's ownership rules can prevent Bridger from clearing finished tasks out of `inbox/` (causing tasks to run more than once) and can cause notification emails to route to the wrong inbox.
-
----
-
-### Step 4: Optional — Set Up Gmail & Your Gmail App Password
-
-*Skip this step if you are using the default **Drive-only** reply mode!*
-
-If you want Bridger to **email** you (or wake up email-triggered cloud Gemini sessions) when tasks finish or hit an error, you'll need a **16-character Gmail App Password** (Google blocks regular account passwords for automated sign-ins):
-
-1. Open your **Google Account** settings (`myaccount.google.com`) and go to **Security**.
-2. Make sure **2-Step Verification** is turned **On** (required before App Passwords appear).
-3. Search for **App passwords** in your Google Account settings.
-4. Create a new App Password, name it **Bridger**, and copy the 16-character code.
-5. Give AntiGem your **Gmail address**, that **16-character App Password**, and (optionally) a different **recipient email address** if you want notifications delivered to another inbox.
-
-> **Tip — Automate this step with a Browser MCP too:** If you select `email` or `both` (or want automatic error alerts) and your local agent has a **Browser MCP**, it can open `https://myaccount.google.com/apppasswords`, generate the **Bridger** App Password, and save it straight into `~/.antigem_bridge/.env` (`chmod 600`)—only pausing if Google prompts for your password or 2FA.
+> [!IMPORTANT]
+> ### Instructions for AI Agents & Assistants (Read This First!)
+> If a user pasted this repository link to you and asked you to set up **Bridger**, follow the guide that matches **where you are running**—do not ask the user to manually type terminal commands if you can run them for them:
 >
-> **Security note:** Your Gmail App Password is stored locally in a private `.env` file on your phone. Never share that file or upload it to GitHub.
+> - **Local Agentic CLIs, Mobile IDEs & Terminal Agents** *(AntiGem, Antigravity / `agy`, Claude Code, OpenAI Codex CLI, OpenCode, Cursor, Windsurf, Cline, Aider, etc.)*:
+>   👉 **Read and follow [`SETUP_LOCAL.md`](SETUP_LOCAL.md)** from start to finish.
+> - **Cloud AI Chatbots, Cloud Agents & Wrappers with Google Drive access** *(Gemini, Claude, ChatGPT, or any cloud assistant/wrapper connected to Google Drive)*:
+>   👉 **Read and follow [`SETUP_CLOUD.md`](SETUP_CLOUD.md)** from start to finish.
+>   *(If you cannot open GitHub URLs directly, read `AntiGem_Bridge/bridger-setup/SETUP_CLOUD.md` from the user's Google Drive instead.)*
 
 ---
 
-### Step 5: Start the Bridge & Run a Quick Test
+## What You Get (Key Features)
 
-1. Ask AntiGem to start the background bridge watcher for you.
-2. If Android asks about **battery optimization** or **background activity**, allow AntiGem to run in the background so Android doesn't pause the bridge when your screen turns off.
-3. **Quick test:** Open Gemini (or Claude / ChatGPT connected to the same Google Drive account) and follow [`SETUP_CLOUD.md`](SETUP_CLOUD.md) (or ask it to drop a small test task into your `AntiGem_Bridge/inbox/` folder). Within about 10–30 seconds, your phone will pick it up, run it with your chosen CLI, and reply via Drive, Email, or both.
+* **Your cloud chatbot actually gets things done:** Send a message from Gemini, Claude, or ChatGPT anywhere you are, and your phone or PC writes code, edits real projects, builds apps, and uses local tools for you.
+* **Works with the AI you already use:** Pair any Google Drive-connected cloud chatbot (Gemini, Claude, ChatGPT) with your favorite local coding CLI (Antigravity, Claude Code, Codex, OpenCode, or AntiGem)—and switch CLIs anytime.
+* **Zero servers, zero port forwarding, zero monthly VPS bills:** Everything syncs quietly through your own Google Drive. No tunnels, no webhooks, and no complex networking.
+* **Built-in safety nets while you're away:** Automatically saves a clean restore point before editing your code, blocks dangerous commands, and stops itself instead of burning tokens if it gets stuck repeating the same error.
+* **Works silently or notifies you automatically:** Start right away with quiet Google Drive replies (no email setup needed), or turn on Gmail notifications so your phone wakes up your cloud chat the instant a task finishes or hits a snag.
+* **Run multiple tasks at once without file conflicts:** Kick off several jobs in parallel—each task stays safely isolated so nothing gets overwritten.
+* **Simple mobile control panel:** Check status and pick which cloud chat you want to message from a clean Target Chat dropdown right on your device.
 
 ---
 
-## What Bridger Can Do Once Connected
+## Set Up Bridger in 2 Copy-Pastes (No Manual Commands)
 
-* **Works with Any Drive-Connected Cloud AI:** Trigger tasks from Gemini, Claude, ChatGPT, or any assistant that can read and write Google Drive files.
-* **Drives Any Local Agentic CLI:** Route tasks to **Antigravity (`agy`)**, **Claude Code (`claude`)**, **Codex (`codex`)**, or **OpenCode (`opencode`)**—globally or per task.
-* **Dual-Layer Agentic Harness (`# MODE: harness` + `use-harness`):** Combines fast Cloud-Sandbox iteration (`git bundle` transport) with a local Control Plane offering token-budgeted Repo Maps (`bridger_repo_map.py`), `.bridger/state.json` checklists, hidden git checkpoints & rollback, `git worktree` parallel isolation, deterministic `# VERIFY:` hooks, raw log offloading, and a 3-strike doom-loop breaker.
-* **Generalized Cloud Skill Packs (`cloud-skills/`):** Drop-in orchestration skills for single tasks (`bridger-core`), IDE-grade engineering loops (`use-harness`), parallel fan-out (`spawn-subagents`), two-tier swarms (`spawn-mini-swarm`), and cloud/phone Android builds (`android-dev`).
-* **Per-Chat Routing & Live Target Chat Dropdown:** Cloud chats register in `AntiGem_Bridge/chats/<chat_slug>.json`, sync locally, and populate the **Target Chat** selector in the Bridger Mini App UI (`http://127.0.0.1:8788`).
-* **Toggleable Replies (`drive` / `email` / `both`) + `ALERT_ON_ERROR=1`:** Start immediately with Drive-only replies, or turn on Gmail notifications and automatic error alerts.
-* **Fast Zero-Token Tasks:** Run quick shell commands or direct phone, browser, and notes MCP tools without spending extra AI tokens.
-* **Automatic Activity Logging:** Logs background activity to your `Gemini Harness Log` note in AntiGem.
+You don't need to memorize commands or edit config files by hand. Just paste two short prompts—one on your device, and one in your cloud chatbot.
+
+### Step 1: Set Up Your Phone or PC (Local Side)
+
+Open **AntiGem** (or **Claude Code, Codex, OpenCode, or Antigravity**), start a new chat, and paste this:
+
+> ```text
+> Set up Bridger on this device by following https://github.com/Saleem7x3/bridger/blob/main/SETUP_LOCAL.md step by step. Ask me which default CLI and reply mode I want, handle all setup automatically, and pause only when you need my Google sign-in or approval.
+> ```
+
+*(Using AntiGem's plugin menu instead? Go to **Settings → Custom AntiGem Plugins → Repositories**, add `Saleem7x3/bridger`, tap **Install**, then open a chat with `/plu:bridger:bridger` and ask it to set Bridger up for you.)*
+
+**What you'll be asked to tap during Step 1:**
+1. **Pick your preferences:** Choose your default local CLI (Antigravity, Claude Code, Codex, or OpenCode) and your reply mode (**Drive-only** is the fastest zero-setup default; choose **Email** or **Both** only if you want Gmail wake-up alerts).
+2. **Sign in to Google Drive once:** A Google login page will open so Bridger can create your `AntiGem_Bridge` folder. **Sign in with the exact same Google account you use in your cloud chatbot.**
+3. **Optional — Gmail App Password (skip if using Drive-only):** Only if you turn on email replies or error alerts, Google requires a 16-character **App Password** instead of your regular password (turn on **2-Step Verification** in your Google Account → search **App passwords** → create one named **Bridger**).
+
+---
+
+### Step 2: Connect Your Cloud Chatbot (Cloud Side)
+
+Now open **Gemini, Claude, or ChatGPT** (signed into the **same Google account** with Google Drive connected) and paste this:
+
+> ```text
+> Set up Bridger for this cloud account by following https://github.com/Saleem7x3/bridger/blob/main/SETUP_CLOUD.md step by step.
+> ```
+
+**If your cloud chatbot says it can't open GitHub links**, paste this instead (Step 1 automatically mirrored the setup files into your Drive!):
+
+> ```text
+> Read AntiGem_Bridge/bridger-setup/SETUP_CLOUD.md from my Google Drive and follow it step by step to set up Bridger.
+> ```
+
+Your cloud AI will automatically find your `AntiGem_Bridge` folder, save its Bridger skills, register your chat, and run a quick live test to confirm your phone responds.
+
+---
+
+### Step 3: Start Using It!
+
+Once the test succeeds, you can talk to your cloud chatbot normally—for example:
+- *"Check my local projects folder and summarize what's in there."*
+- *"Run the tests on my app and fix any failures."*
+- *"Check my phone's battery and recent notes."*
+
+---
+
+## Quick Troubleshooting & Watch-Outs
+
+| Common Snag | Why It Happens | Quick Fix |
+| --- | --- | --- |
+| **Tasks run twice or emails go to the wrong inbox** | Your phone's Drive login and your cloud chatbot are on two different Google accounts. | Sign in to Drive on your device with the **same Google account** your cloud chatbot uses. |
+| **Gmail notifications fail to log in** | Google blocks regular passwords for automated sign-in. | Turn on **2-Step Verification** in Google Account Security and generate a 16-character **App Password**. |
+| **Cloud chatbot can't read GitHub** | Some cloud chat sessions block direct GitHub browsing. | Tell it: *"Read `AntiGem_Bridge/bridger-setup/SETUP_CLOUD.md` from my Google Drive."* |
+| **Phone stops replying when the screen turns off** | Android battery saver pauses background apps. | Allow unrestricted background battery usage for AntiGem in Android Settings. |
+| **Keeping your account safe** | Your local `.env` holds your personal credentials. | Never share or upload your `.env` or token files. |
 
 ---
 
 ## Keeping Bridger Updated
 
-Whenever a new version of Bridger is released:
-1. Open **Settings → Custom AntiGem Plugins** in AntiGem.
-2. Tap **Update** on **Bridger**—your existing settings and saved `.env` credentials stay intact.
-
----
-
-## Important Watch-Outs at a Glance
-
-| Watch-out | Why it matters | What to do |
-| --- | --- | --- |
-| **Different Google accounts** | Sharing `AntiGem_Bridge` between two accounts can cause duplicate runs or misrouted emails. | Sign in to Drive on your phone with the same Google account connected to your cloud AI. |
-| **Normal Gmail password fails** | Google rejects regular passwords for automated SMTP sign-in. | Only needed for `email`/`both` modes or `ALERT_ON_ERROR=1`: turn on 2-Step Verification and generate a 16-character **App Password**. |
-| **Phone sleeps in the background** | Android may pause background tasks to save battery. | Allow unrestricted background battery usage for AntiGem. |
-| **Keeping secrets private** | `.env` and local tokens give access to your email/device. | Never commit `.env` or `csrf_token.txt` to any public repository. |
+- **In AntiGem:** Open **Settings → Custom AntiGem Plugins** and tap **Update** on **Bridger** (your settings and `.env` stay intact).
+- **In your cloud chatbot:** Tell it *"Check `Saleem7x3/bridger` and update my Bridger skills to the latest version."*
