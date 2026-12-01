@@ -1,0 +1,1785 @@
+#!/usr/bin/env python3
+"""Local HTTP API server for the Bridger AntiGem Mini App UI.
+
+Binds strictly to 127.0.0.1 (default port 8788, outside AntiGem's reserved
+ports) and bridges the sandboxed Mini App WebView to:
+  1. Sending messages TO Gemini (gmail_push.py [To-Gemini] / Drive outbox/)
+  2. Viewing harness-use-only work (# MODE: bash / mcp + Gemini Harness Log)
+  3. Viewing & interacting with Gemini <-> Agent chats (jarvis_mcp + tasks + logs)
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import threading
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+from datetime import datetime, timezone
+from http import HTTPStatus
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+
+SCRIPT_DIR = Path(__file__).resolve().parent
+if str(SCRIPT_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPT_DIR))
+
+import bridge_log  # noqa: E402
+
+DEFAULT_HOST = "127.0.0.1"
+DEFAULT_PORT = int(os.environ.get("BRIDGER_UI_PORT", "8788"))
+DEFAULT_MCP_CONFIG = os.path.expanduser("~/.gemini/config/mcp_config.json")
+DEFAULT_PROJECTS_ROOT = os.path.expanduser("~/projects")
+NOTE_TITLE = "Gemini Harness Log"
+CHAT_SLUG_RE = re.compile(r"^[a-zA-Z0-9_-]+$")
+TASK_HEADER_LIMIT = 15
+
+HEADER_PATTERNS = {
+    "mode": re.compile(r"^#\s*MODE:\s*(bash|mcp|agent)\s*$", re.IGNORECASE),
+    "agent": re.compile(r"^#\s*AGENT:\s*(agy|claude|codex|opencode)\s*$", re.IGNORECASE),
+    "reply": re.compile(r"^#\s*REPLY:\s*(drive|email|both)\s*$", re.IGNORECASE),
+    "project": re.compile(r"^#\s*PROJECT:\s*(.+)$"),
+    "notify": re.compile(r"^#\s*NOTIFY:\s*(none|email)\s*$", re.IGNORECASE),
+    "chat": re.compile(r"^#\s*CHAT:\s*([a-zA-Z0-9_-]+)\s*$"),
+    "hop": re.compile(r"^#\s*HOP:\s*([0-9]+)\s*/\s*([0-9]+)\s*$"),
+    "batch": re.compile(r"^#\s*BATCH:\s*([A-Za-z0-9._-]+)\s+([1-9][0-9]*)\s*$"),
+}
+
+HARNESS_NOTE_ENTRY_RE = re.compile(
+    r"^── \[([^\]]+)\]\s+(\S+)\s+\|\s+mode=(\S+)\s+\|\s+exit=(\S+)\s*$",
+    re.MULTILINE,
+)
+
+
+def _utc_iso(epoch_seconds: float | None = None) -> str:
+    dt = datetime.fromtimestamp(epoch_seconds if epoch_seconds is not None else time.time(), tz=timezone.utc)
+    return dt.strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _parse_iso_epoch_ms(ts: str) -> int:
+    clean = (ts or "").strip()
+    if not clean:
+        return 0
+    for fmt in ("%Y-%m-%dT%H:%M:%SZ", "%Y-%m-%d %H:%M:%S UTC", "%Y-%m-%dT%H:%M:%S.%fZ"):
+        try:
+            dt = datetime.strptime(clean, fmt).replace(tzinfo=timezone.utc)
+            return int(dt.timestamp() * 1000)
+        except ValueError:
+            continue
+    return 0
+
+
+def parse_env_file(env_path: Path) -> dict[str, str]:
+    values: dict[str, str] = {}
+    if not env_path.exists():
+        return values
+    try:
+        raw_lines = env_path.read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError:
+        return values
+
+    for raw_line in raw_lines:
+        line = raw_line.strip()
+        if not line or line.startswith("#"):
+            continue
+        if line.startswith("export "):
+            line = line[len("export "):].strip()
+        if "=" not in line:
+            continue
+        key, val = line.split("=", 1)
+        key = key.strip()
+        val = val.strip()
+        if len(val) >= 2 and ((val[0] == val[-1] == '"') or (val[0] == val[-1] == "'")):
+            val = val[1:-1]
+        if key:
+            values[key] = val
+    return values
+
+
+def unwrap_code_fence(raw_text: str) -> str:
+    stripped = raw_text.strip()
+    if not stripped.startswith("```"):
+        return stripped
+    lines = stripped.splitlines()
+    if len(lines) >= 2 and lines[0].lstrip().startswith("```") and lines[-1].strip() == "```":
+        return "\n".join(lines[1:-1]).strip()
+    return stripped
+
+
+def parse_task_text(raw_text: str, default_agent: str = "agy", default_reply: str = "drive") -> tuple[dict, str]:
+    meta = {
+        "mode": "agent",
+        "agent": default_agent,
+        "reply": default_reply,
+        "notify": "none",
+        "project": "",
+        "chat": "",
+        "hop": "",
+        "batch_id": "",
+        "batch_total": "",
+    }
+    in_fence = False
+    emitted_content = False
+    saw_header = False
+    saw_reply = False
+    body_lines: list[str] = []
+
+    for line_num, raw_line in enumerate(raw_text.splitlines(), start=1):
+        line = raw_line.rstrip("\r")
+        if not emitted_content and line_num <= TASK_HEADER_LIMIT and not in_fence:
+            if re.match(r"^\s*```", line):
+                in_fence = True
+            else:
+                matched = False
+                for key, pattern in HEADER_PATTERNS.items():
+                    m = pattern.match(line)
+                    if not m:
+                        continue
+                    if key == "mode":
+                        meta["mode"] = m.group(1).lower()
+                    elif key == "agent":
+                        meta["agent"] = m.group(1).lower()
+                    elif key == "reply":
+                        meta["reply"] = m.group(1).lower()
+                        saw_reply = True
+                    elif key == "project":
+                        val = m.group(1).strip()
+                        if val:
+                            meta["project"] = val
+                        else:
+                            continue
+                    elif key == "notify":
+                        val = m.group(1).lower()
+                        meta["notify"] = val
+                        if not saw_reply:
+                            meta["reply"] = "both" if val == "email" else "drive"
+                    elif key == "chat":
+                        meta["chat"] = m.group(1)
+                    elif key == "hop":
+                        meta["hop"] = f"{m.group(1)}/{m.group(2)}"
+                    elif key == "batch":
+                        meta["batch_id"] = m.group(1)
+                        meta["batch_total"] = m.group(2)
+                    saw_header = True
+                    matched = True
+                    break
+                if matched:
+                    continue
+
+        if saw_header and not emitted_content and not line.strip():
+            continue
+
+        emitted_content = True
+        body_lines.append(line)
+
+    body = "\n".join(body_lines).strip()
+    return meta, body
+
+
+def parse_outbox_result(raw_text: str) -> dict:
+    info: dict[str, object] = {
+        "timestamp_utc": "",
+        "mode": "",
+        "agent": "",
+        "workspace": "",
+        "workdir": "",
+        "exit_code": None,
+        "chat": "",
+        "hop": "",
+        "batch": "",
+        "output": "",
+    }
+    lines = raw_text.splitlines()
+    output_idx: int | None = None
+    for idx, line in enumerate(lines):
+        if line.strip() == "## Output":
+            output_idx = idx
+            break
+        m = re.match(r"^-\s+\*\*([^*]+):\*\*\s*(.+)$", line.strip())
+        if not m:
+            continue
+        label = m.group(1).strip().lower()
+        val = m.group(2).strip()
+        if val.startswith("`") and val.endswith("`") and len(val) >= 2:
+            val = val[1:-1]
+        if "timestamp" in label:
+            info["timestamp_utc"] = val
+        elif label == "mode":
+            info["mode"] = val.lower()
+        elif label == "agent":
+            info["agent"] = val.lower()
+        elif label == "workspace":
+            info["workspace"] = val
+        elif label == "workdir":
+            info["workdir"] = val
+        elif label == "exit code":
+            try:
+                info["exit_code"] = int(val)
+            except ValueError:
+                info["exit_code"] = None
+        elif label == "chat":
+            info["chat"] = val
+        elif label == "hop":
+            info["hop"] = val
+        elif label == "batch":
+            info["batch"] = val
+
+    if output_idx is not None:
+        tail_lines = lines[output_idx + 1 :]
+        while tail_lines and not tail_lines[0].strip():
+            tail_lines.pop(0)
+        if tail_lines and tail_lines[0].strip().startswith("```"):
+            tail_lines.pop(0)
+        while tail_lines and not tail_lines[-1].strip():
+            tail_lines.pop()
+        if tail_lines and tail_lines[-1].strip() == "```":
+            tail_lines.pop()
+        info["output"] = "\n".join(tail_lines).strip()
+
+    return info
+
+
+def try_parse_mcp_payload(body: str) -> list[dict] | None:
+    cleaned = unwrap_code_fence(body)
+    if not cleaned:
+        return None
+    try:
+        parsed = json.loads(cleaned)
+    except ValueError:
+        return None
+    items = [parsed] if isinstance(parsed, dict) else parsed
+    if not isinstance(items, list):
+        return None
+    calls = []
+    for item in items:
+        if isinstance(item, dict) and item.get("server") and item.get("tool"):
+            calls.append(
+                {
+                    "server": str(item["server"]),
+                    "tool": str(item["tool"]),
+                    "args": item.get("args") if "args" in item else item.get("arguments", {}),
+                }
+            )
+    return calls or None
+
+
+def try_parse_mcp_output(output: str) -> dict | None:
+    cleaned = output.strip()
+    if not cleaned:
+        return None
+    try:
+        parsed = json.loads(cleaned)
+        if isinstance(parsed, dict) and parsed.get("mode") == "mcp" and isinstance(parsed.get("results"), list):
+            return parsed
+    except ValueError:
+        pass
+    return None
+
+
+def derive_jarvis_title(filename: str) -> str:
+    stem = os.path.splitext(os.path.basename(filename))[0]
+    cleaned = " ".join(stem.replace("_", " ").replace("-", " ").split())
+    if not cleaned:
+        return "[Gemini] Bridge Task"
+    if cleaned.lower().startswith("[gemini]"):
+        return cleaned[:64]
+    return f"[Gemini] {cleaned}"[:64]
+
+
+def humanize_task_title(filename: str) -> str:
+    stem = os.path.splitext(os.path.basename(filename))[0]
+    return " ".join(stem.replace("_", " ").replace("-", " ").split()) or filename
+
+
+def parse_harness_note(note_text: str) -> list[dict]:
+    matches = list(HARNESS_NOTE_ENTRY_RE.finditer(note_text or ""))
+    entries: list[dict] = []
+    for i, m in enumerate(matches):
+        start = m.end()
+        end = matches[i + 1].start() if i + 1 < len(matches) else len(note_text)
+        block = note_text[start:end].strip()
+        ts_str = m.group(1).strip()
+        task_name = m.group(2).strip()
+        mode = m.group(3).strip().lower()
+        exit_raw = m.group(4).strip()
+        try:
+            exit_code: int | None = int(exit_raw)
+        except ValueError:
+            exit_code = None
+
+        inp = ""
+        out = ""
+        if "Input:\n" in block:
+            after_in = block.split("Input:\n", 1)[1]
+            if "\nOutput:\n" in after_in:
+                inp, out = after_in.split("\nOutput:\n", 1)
+            else:
+                inp = after_in
+        elif "Output:\n" in block:
+            out = block.split("Output:\n", 1)[1]
+        elif block:
+            out = block
+
+        epoch_ms = _parse_iso_epoch_ms(ts_str)
+        entries.append(
+            {
+                "id": f"note:{i}:{task_name}",
+                "filename": task_name,
+                "title": humanize_task_title(task_name),
+                "mode": mode,
+                "status": "ok" if exit_code == 0 else "error",
+                "exit_code": exit_code,
+                "timestamp_utc": ts_str,
+                "epoch_ms": epoch_ms,
+                "project": "",
+                "workdir": "",
+                "chat": "",
+                "hop": "",
+                "batch_id": "",
+                "batch_total": "",
+                "input_raw": inp.strip(),
+                "output_raw": out.strip(),
+                "mcp_calls": try_parse_mcp_payload(inp) if mode == "mcp" else None,
+                "mcp_results": try_parse_mcp_output(out) if mode == "mcp" else None,
+                "source": "notes_log",
+            }
+        )
+    entries.reverse()
+    return entries
+
+
+class McpBridgeClient:
+    """Thread-safe Streamable HTTP client with short TTL cache for AntiGem local MCP."""
+
+    def __init__(self, mcp_config_path: Path) -> None:
+        self.mcp_config_path = mcp_config_path
+        self._cache: dict[str, tuple[float, object]] = {}
+        self._lock = threading.Lock()
+
+    def _load_server(self, server_key: str) -> tuple[str, dict[str, str]]:
+        cfg = json.loads(self.mcp_config_path.read_text(encoding="utf-8"))
+        servers = cfg.get("mcpServers") or cfg
+        entry = servers.get(server_key) or {}
+        url = str(entry.get("serverUrl") or entry.get("url") or "")
+        if not url:
+            short = "jarvis" if "jarvis" in server_key else "notes"
+            url = f"http://127.0.0.1:8767/{short}"
+        raw_headers = entry.get("headers") or {}
+        headers = {str(k): str(v) for k, v in raw_headers.items()} if isinstance(raw_headers, dict) else {}
+        headers["Content-Type"] = "application/json"
+        headers["Accept"] = "application/json, text/event-stream"
+        return url, headers
+
+    @staticmethod
+    def _parse_body(raw: str) -> dict:
+        text = raw.strip()
+        if not text:
+            return {}
+        if text.startswith("data:") or "\ndata:" in text:
+            last_obj = {}
+            for line in text.splitlines():
+                if line.startswith("data:"):
+                    payload = line[5:].strip()
+                    if payload and payload != "[DONE]":
+                        last_obj = json.loads(payload)
+            return last_obj
+        return json.loads(text)
+
+    def _post(self, url: str, headers: dict[str, str], payload: dict, timeout: float) -> tuple[dict[str, str], dict]:
+        req = urllib.request.Request(
+            url,
+            data=json.dumps(payload).encode("utf-8"),
+            headers=headers,
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            resp_headers = {k.lower(): v for k, v in resp.headers.items()}
+            raw = resp.read().decode("utf-8", errors="replace")
+            return resp_headers, self._parse_body(raw)
+
+    def call_tool(
+        self,
+        server_key: str,
+        tool: str,
+        arguments: dict,
+        *,
+        timeout: float = 6.0,
+        cache_ttl: float = 0.0,
+        fresh: bool = False,
+    ) -> dict:
+        cache_key = f"{server_key}:{tool}:{json.dumps(arguments, sort_keys=True)}"
+        now = time.monotonic()
+        if cache_ttl > 0 and not fresh:
+            with self._lock:
+                hit = self._cache.get(cache_key)
+                if hit and (now - hit[0]) < cache_ttl:
+                    return hit[1]  # type: ignore[return-value]
+
+        try:
+            url, headers = self._load_server(server_key)
+            resp_headers, init_data = self._post(
+                url,
+                headers,
+                {
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "initialize",
+                    "params": {
+                        "protocolVersion": "2024-11-05",
+                        "capabilities": {},
+                        "clientInfo": {"name": "bridger-ui-server", "version": "1.0"},
+                    },
+                },
+                timeout=timeout,
+            )
+            if init_data.get("error"):
+                raise RuntimeError(str(init_data["error"]))
+            sid = resp_headers.get("mcp-session-id")
+            if sid:
+                headers["Mcp-Session-Id"] = sid
+            try:
+                self._post(
+                    url,
+                    headers,
+                    {"jsonrpc": "2.0", "method": "notifications/initialized", "params": {}},
+                    timeout=timeout,
+                )
+            except Exception:
+                pass
+            _, res = self._post(
+                url,
+                headers,
+                {"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": tool, "arguments": arguments}},
+                timeout=timeout,
+            )
+            if "error" in res:
+                raise RuntimeError(str(res["error"]))
+            result = res.get("result") or {}
+            texts = [
+                str(item.get("text") or "")
+                for item in (result.get("content") or [])
+                if isinstance(item, dict) and item.get("type") == "text"
+            ]
+            joined = "\n".join(texts).strip()
+            if result.get("isError"):
+                if "stop polling" in joined.lower():
+                    with self._lock:
+                        hit = self._cache.get(cache_key)
+                        if hit:
+                            return hit[1]  # type: ignore[return-value]
+                raise RuntimeError(joined or f"{tool} returned error")
+            parsed = json.loads(joined) if joined.startswith("{") or joined.startswith("[") else {"text": joined}
+            if cache_ttl > 0:
+                with self._lock:
+                    self._cache[cache_key] = (time.monotonic(), parsed)
+            return parsed
+        except Exception as exc:
+            if cache_ttl > 0 and "stop polling" in str(exc).lower():
+                with self._lock:
+                    hit = self._cache.get(cache_key)
+                    if hit:
+                        return hit[1]  # type: ignore[return-value]
+            raise
+
+
+class BridgerBackend:
+    """Core backend service used by the HTTP request handler."""
+
+    def __init__(
+        self,
+        bridge_dir: Path,
+        mcp_config_path: Path,
+        projects_root: Path,
+        rclone_remote: str = "gdrive",
+        drive_bridge_dir: str = "AntiGem_Bridge",
+    ) -> None:
+        self.bridge_dir = bridge_dir
+        self.mcp_config_path = mcp_config_path
+        self.projects_root = projects_root
+        self.rclone_remote = rclone_remote
+        self.drive_bridge_dir = drive_bridge_dir
+        self.mcp = McpBridgeClient(mcp_config_path)
+
+    def env_config(self) -> dict[str, str]:
+        return parse_env_file(self.bridge_dir / ".env")
+
+    def resolved_defaults(self) -> dict[str, object]:
+        env = self.env_config()
+        reply_mode = (env.get("REPLY_MODE") or os.environ.get("REPLY_MODE") or "drive").strip().lower()
+        if reply_mode not in ("drive", "email", "both"):
+            reply_mode = "drive"
+        agent_bin = (env.get("AGENT_BIN") or os.environ.get("AGENT_BIN") or "agy").strip().lower()
+        gmail_addr = (env.get("GMAIL_ADDRESS") or "").strip()
+        gmail_pass = (env.get("GMAIL_APP_PASSWORD") or "").strip()
+        gmail_to = (env.get("GMAIL_TO_ADDRESS") or gmail_addr).strip()
+        gmail_ok = bool(gmail_addr and gmail_pass)
+        return {
+            "reply_mode": reply_mode,
+            "agent_bin": agent_bin,
+            "poll_interval": int(env.get("POLL_INTERVAL") or os.environ.get("POLL_INTERVAL") or 10),
+            "max_workers": int(env.get("MAX_WORKERS") or os.environ.get("MAX_WORKERS") or 3),
+            "gmail_configured": gmail_ok,
+            "gmail_to_masked": self._mask_email(gmail_to) if gmail_ok else "",
+            "rclone_available": bool(shutil.which("rclone")),
+            "remote_name": self.rclone_remote,
+            "drive_bridge_dir": self.drive_bridge_dir,
+        }
+
+    @staticmethod
+    def _mask_email(addr: str) -> str:
+        if "@" not in addr:
+            return addr
+        local, domain = addr.split("@", 1)
+        if len(local) <= 2:
+            return f"{local[0]}*@{domain}" if local else f"*@{domain}"
+        return f"{local[:2]}***@{domain}"
+
+    def _scan_tasks(self) -> list[dict]:
+        defaults = self.resolved_defaults()
+        default_agent = str(defaults["agent_bin"])
+        default_reply = str(defaults["reply_mode"])
+        outbox_dir = self.bridge_dir / "outbox"
+        done_dir = self.bridge_dir / "done"
+        inbox_dir = self.bridge_dir / "inbox"
+        proc_dir = self.bridge_dir / "processing"
+
+        outbox_map: dict[str, tuple[Path, dict, float]] = {}
+        if outbox_dir.is_dir():
+            for p in outbox_dir.iterdir():
+                if not p.is_file() or not p.name.endswith("_result.md"):
+                    continue
+                try:
+                    raw = p.read_text(encoding="utf-8", errors="replace")
+                    mtime = p.stat().st_mtime
+                except OSError:
+                    continue
+                parsed = parse_outbox_result(raw)
+                outbox_map[p.name] = (p, parsed, mtime)
+
+        records_by_name: dict[str, dict] = {}
+
+        def ingest_file(task_path: Path, state_hint: str) -> None:
+            if not task_path.is_file() or task_path.suffix.lower() not in (".md", ".txt"):
+                return
+            try:
+                raw_task = task_path.read_text(encoding="utf-8", errors="replace")
+                stat = task_path.stat()
+            except OSError:
+                return
+
+            meta, body = parse_task_text(raw_task, default_agent=default_agent, default_reply=default_reply)
+            outbox_name = f"{task_path.stem}_result.md"
+            out_entry = outbox_map.get(outbox_name)
+
+            # Skip stale leftover processing slots if a newer or long-completed result already exists.
+            if state_hint == "running":
+                done_match = done_dir / task_path.name
+                age_sec = time.time() - stat.st_mtime
+                if out_entry and (out_entry[2] >= stat.st_mtime or age_sec > 300):
+                    return
+                if done_match.is_file() and age_sec > 300:
+                    return
+
+            exit_code = None
+            output_raw = ""
+            timestamp_utc = _utc_iso(stat.st_mtime)
+            workdir = ""
+            workspace = meta["project"] or "Gemini Bridge"
+            if out_entry:
+                _, out_parsed, out_mtime = out_entry
+                exit_code = out_parsed.get("exit_code")
+                output_raw = str(out_parsed.get("output") or "")
+                if out_parsed.get("timestamp_utc"):
+                    timestamp_utc = str(out_parsed["timestamp_utc"])
+                else:
+                    timestamp_utc = _utc_iso(out_mtime)
+                workdir = str(out_parsed.get("workdir") or "")
+                if out_parsed.get("workspace"):
+                    workspace = str(out_parsed["workspace"])
+                if not meta["chat"] and out_parsed.get("chat"):
+                    meta["chat"] = str(out_parsed["chat"])
+                if not meta["hop"] and out_parsed.get("hop"):
+                    meta["hop"] = str(out_parsed["hop"])
+
+            if state_hint in ("queued", "running"):
+                status = state_hint
+            elif exit_code is None:
+                status = "ok"
+            elif exit_code == 0:
+                status = "ok"
+            else:
+                status = "error"
+
+            epoch_ms = _parse_iso_epoch_ms(timestamp_utc) or int(stat.st_mtime * 1000)
+            mode = str(meta["mode"])
+            rec = {
+                "id": task_path.name,
+                "filename": task_path.name,
+                "title": humanize_task_title(task_path.name),
+                "jarvis_title": derive_jarvis_title(task_path.name),
+                "mode": mode,
+                "agent": str(meta["agent"]) if mode == "agent" else "none",
+                "reply": str(meta["reply"]),
+                "notify": str(meta["notify"]),
+                "status": status,
+                "exit_code": exit_code,
+                "timestamp_utc": timestamp_utc,
+                "epoch_ms": epoch_ms,
+                "project": workspace,
+                "project_raw": str(meta["project"]),
+                "workdir": workdir,
+                "chat": str(meta["chat"]),
+                "hop": str(meta["hop"]),
+                "batch_id": str(meta["batch_id"]),
+                "batch_total": str(meta["batch_total"]),
+                "input_raw": unwrap_code_fence(body) if mode in ("bash", "mcp") else body,
+                "output_raw": output_raw,
+                "outbox_file": outbox_name if out_entry else "",
+                "mcp_calls": try_parse_mcp_payload(body) if mode == "mcp" else None,
+                "mcp_results": try_parse_mcp_output(output_raw) if mode == "mcp" else None,
+                "source": "bridge_files",
+            }
+            records_by_name[task_path.name] = rec
+
+        if done_dir.is_dir():
+            for p in done_dir.iterdir():
+                ingest_file(p, "done")
+        if proc_dir.is_dir():
+            for slot in proc_dir.iterdir():
+                if slot.is_dir():
+                    for p in slot.iterdir():
+                        ingest_file(p, "running")
+        if inbox_dir.is_dir():
+            for p in inbox_dir.iterdir():
+                ingest_file(p, "queued")
+
+        # Include orphan outbox results (if original done file was removed)
+        for out_name, (out_path, out_parsed, out_mtime) in outbox_map.items():
+            stem = out_name[: -len("_result.md")]
+            if any(os.path.splitext(name)[0] == stem for name in records_by_name):
+                continue
+            mode = str(out_parsed.get("mode") or "agent")
+            exit_code = out_parsed.get("exit_code")
+            ts_utc = str(out_parsed.get("timestamp_utc") or _utc_iso(out_mtime))
+            output_raw = str(out_parsed.get("output") or "")
+            records_by_name[f"{stem}.md"] = {
+                "id": f"{stem}.md",
+                "filename": f"{stem}.md",
+                "title": humanize_task_title(stem),
+                "jarvis_title": derive_jarvis_title(stem),
+                "mode": mode,
+                "agent": str(out_parsed.get("agent") or "none"),
+                "reply": "",
+                "notify": "",
+                "status": "ok" if exit_code in (None, 0) else "error",
+                "exit_code": exit_code,
+                "timestamp_utc": ts_utc,
+                "epoch_ms": _parse_iso_epoch_ms(ts_utc) or int(out_mtime * 1000),
+                "project": str(out_parsed.get("workspace") or "Gemini Bridge"),
+                "project_raw": "",
+                "workdir": str(out_parsed.get("workdir") or ""),
+                "chat": str(out_parsed.get("chat") or ""),
+                "hop": str(out_parsed.get("hop") or ""),
+                "batch_id": "",
+                "batch_total": "",
+                "input_raw": "",
+                "output_raw": output_raw,
+                "outbox_file": out_name,
+                "mcp_calls": None,
+                "mcp_results": try_parse_mcp_output(output_raw) if mode == "mcp" else None,
+                "source": "outbox_only",
+            }
+
+        items = list(records_by_name.values())
+        items.sort(key=lambda x: (int(x.get("epoch_ms") or 0), str(x.get("filename") or "")), reverse=True)
+        return items
+
+    def _watcher_tmux_status(self) -> tuple[bool, list[str]]:
+        if not shutil.which("tmux"):
+            return False, []
+        try:
+            chk = subprocess.run(
+                ["tmux", "has-session", "-t", "antigem-bridge"],
+                capture_output=True,
+                text=True,
+                timeout=3,
+            )
+            running = chk.returncode == 0
+            lines: list[str] = []
+            if running:
+                cap = subprocess.run(
+                    ["tmux", "capture-pane", "-pt", "antigem-bridge", "-S", "-40"],
+                    capture_output=True,
+                    text=True,
+                    timeout=3,
+                )
+                if cap.returncode == 0:
+                    lines = [ln for ln in cap.stdout.splitlines() if ln.strip()][-35:]
+            return running, lines
+        except Exception:
+            return False, []
+
+    def _get_harness_note_entries(self, fresh: bool = False) -> tuple[bool, list[dict]]:
+        try:
+            listed = self.mcp.call_tool(
+                "notes_mcp",
+                "notes_list",
+                {"kind": "note", "query": NOTE_TITLE, "limit": 10},
+                timeout=5.0,
+                cache_ttl=3.0,
+                fresh=fresh,
+            )
+            notes = listed.get("notes") or listed.get("items") or []
+            note_id = None
+            for n in notes:
+                if isinstance(n, dict) and n.get("title") == NOTE_TITLE:
+                    note_id = n.get("id")
+                    break
+            if not note_id:
+                return True, []
+            full = self.mcp.call_tool(
+                "notes_mcp",
+                "notes_get",
+                {"id": note_id},
+                timeout=5.0,
+                cache_ttl=3.0,
+                fresh=fresh,
+            )
+            return True, parse_harness_note(str(full.get("text") or ""))
+        except Exception:
+            return False, []
+
+    def _get_jarvis_chats(self, fresh: bool = False) -> tuple[bool, list[dict], dict | None]:
+        try:
+            state = self.mcp.call_tool("jarvis_mcp", "jarvis_get_state", {}, timeout=5.0, cache_ttl=2.5, fresh=fresh)
+        except Exception:
+            state = None
+        try:
+            res = self.mcp.call_tool(
+                "jarvis_mcp",
+                "jarvis_list_chats",
+                {"limit": 50, "sort": "updated_desc"},
+                timeout=5.0,
+                cache_ttl=2.5,
+                fresh=fresh,
+            )
+            chats = res.get("chats") if isinstance(res, dict) else []
+            return True, [c for c in (chats or []) if isinstance(c, dict)], state
+        except Exception:
+            return False, [], state
+
+    def get_status(self, fresh: bool = False) -> dict:
+        defaults = self.resolved_defaults()
+        watcher_running, tmux_tail = self._watcher_tmux_status()
+        tasks = self._scan_tasks()
+        messages = bridge_log.read_messages(self.bridge_dir, limit=250)
+        jarvis_ok, jarvis_chats, jarvis_state = self._get_jarvis_chats(fresh=fresh)
+        notes_ok, _ = self._get_harness_note_entries(fresh=False)
+
+        running_tasks = [t for t in tasks if t["status"] == "running"]
+        queued_tasks = [t for t in tasks if t["status"] == "queued"]
+        harness_tasks = [t for t in tasks if t["mode"] in ("bash", "mcp")]
+        agent_tasks = [t for t in tasks if t["mode"] == "agent"]
+
+        return {
+            "ok": True,
+            "time_utc": _utc_iso(),
+            "watcher_running": watcher_running,
+            "tmux_tail": tmux_tail,
+            "jarvis_reachable": jarvis_ok,
+            "notes_reachable": notes_ok,
+            "pending_approvals": ((jarvis_state or {}).get("pending_permissions") or {}).get("count", 0),
+            "config": defaults,
+            "counts": {
+                "queued": len(queued_tasks),
+                "running": len(running_tasks),
+                "harness": len(harness_tasks),
+                "agent_tasks": len(agent_tasks),
+                "messages": len(messages),
+                "jarvis_chats": len(jarvis_chats),
+            },
+        }
+
+    def get_messages(self, chat: str = "", limit: int = 120) -> dict:
+        tasks = self._scan_tasks()
+        records = bridge_log.read_messages(self.bridge_dir, limit=max(limit, 1), chat=chat or None, newest_first=False)
+        existing_drive_files = {r.get("drive_file") for r in records if r.get("drive_file")}
+
+        # Also include any Drive outbox to_gemini_*.md files not in jsonl
+        outbox_dir = self.bridge_dir / "outbox"
+        if outbox_dir.is_dir():
+            for p in sorted(outbox_dir.glob("to_gemini_*.md")):
+                rel = f"outbox/{p.name}"
+                if rel in existing_drive_files:
+                    continue
+                try:
+                    raw = p.read_text(encoding="utf-8", errors="replace")
+                    st = p.stat()
+                except OSError:
+                    continue
+                parsed = self._parse_to_gemini_md(raw, p.name, st.st_mtime)
+                if chat and parsed.get("chat") != chat:
+                    continue
+                records.append(parsed)
+
+        records.sort(key=lambda r: (int(r.get("epoch_ms") or 0), str(r.get("ts") or "")))
+        if limit > 0 and len(records) > limit:
+            records = records[-limit:]
+
+        slugs = sorted(
+            {
+                str(x).strip()
+                for x in (
+                    [t.get("chat") for t in tasks]
+                    + [r.get("chat") for r in bridge_log.read_messages(self.bridge_dir, limit=500)]
+                )
+                if x and str(x).strip()
+            }
+        )
+        projects = self._discover_projects(tasks)
+        return {
+            "ok": True,
+            "messages": records,
+            "chat_slugs": slugs,
+            "projects": projects,
+            "defaults": self.resolved_defaults(),
+        }
+
+    @staticmethod
+    def _parse_to_gemini_md(raw: str, filename: str, mtime: float) -> dict:
+        lines = raw.splitlines()
+        meta: dict[str, str] = {}
+        body_start = 0
+        for idx, ln in enumerate(lines):
+            if ln.strip() == "---":
+                body_start = idx + 1
+                break
+            m = re.match(r"^-\s+\*\*([^*]+):\*\*\s*(.+)$", ln.strip())
+            if m:
+                k = m.group(1).strip().lower()
+                v = m.group(2).strip().strip("`")
+                meta[k] = v
+        body = "\n".join(lines[body_start:]).strip() if body_start else raw.strip()
+        ts = meta.get("timestamp (utc)") or _utc_iso(mtime)
+        return bridge_log.normalize_record(
+            {
+                "id": f"drive:{filename}",
+                "ts": ts,
+                "epoch_ms": _parse_iso_epoch_ms(ts) or int(mtime * 1000),
+                "direction": "to_gemini",
+                "source": "drive_outbox",
+                "sender": meta.get("sender") or "You",
+                "tag": meta.get("tag") or "To-Gemini",
+                "chat": meta.get("chat") or "",
+                "project": meta.get("project") or "",
+                "subject": meta.get("subject") or f"[To-Gemini] {filename}",
+                "message": body,
+                "delivery": "drive",
+                "drive_file": f"outbox/{filename}",
+                "ok": True,
+                "status_detail": f"Saved to {filename}",
+            }
+        )
+
+    def _discover_projects(self, tasks: list[dict]) -> list[str]:
+        names: set[str] = set()
+        if self.projects_root.is_dir():
+            for p in self.projects_root.iterdir():
+                if p.is_dir() and not p.name.startswith("."):
+                    names.add(p.name)
+        for t in tasks:
+            pr = str(t.get("project_raw") or "").strip()
+            if pr:
+                names.add(pr)
+        return sorted(names, key=str.casefold)
+
+    def send_to_gemini(self, payload: dict) -> tuple[int, dict]:
+        message = payload.get("message")
+        if not isinstance(message, str) or not message.strip():
+            return 400, {"ok": False, "error": "Message body is required."}
+        message_clean = message.strip()
+
+        chat = str(payload.get("chat") or "").strip()
+        if chat and not CHAT_SLUG_RE.fullmatch(chat):
+            return 400, {"ok": False, "error": "Chat slug must match [a-zA-Z0-9_-]+."}
+
+        project = str(payload.get("project") or "").strip()
+        kind = str(payload.get("kind") or "message").strip().lower()
+        tag = "AntiGem-Alert" if kind == "alert" else "To-Gemini"
+
+        defaults = self.resolved_defaults()
+        requested_delivery = str(payload.get("delivery") or "auto").strip().lower()
+        if requested_delivery == "auto":
+            delivery = str(defaults["reply_mode"])
+        elif requested_delivery in ("email", "drive", "both"):
+            delivery = requested_delivery
+        else:
+            return 400, {"ok": False, "error": f"Invalid delivery mode: {requested_delivery}"}
+
+        custom_suffix = str(payload.get("subject_suffix") or "").strip()
+        if custom_suffix:
+            suffix = " ".join(custom_suffix.splitlines())[:80]
+        elif project:
+            suffix = " ".join(project.splitlines())[:80]
+        else:
+            first_line = next((ln.strip() for ln in message_clean.splitlines() if ln.strip()), "Message from Bridger UI")
+            suffix = first_line[:80]
+
+        effective_tag = f"{tag}:{chat}" if chat else tag
+        subject = f"[{effective_tag}] {suffix}" if suffix else f"[{effective_tag}]"
+        ts_iso = bridge_log.utc_now_iso()
+
+        drive_result: dict | None = None
+        email_result: dict | None = None
+        drive_rel = ""
+        overall_ok = True
+        details: list[str] = []
+
+        if delivery in ("drive", "both"):
+            stamp_slug = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+            chat_part = f"_{chat}" if chat else ""
+            fname = f"to_gemini_{stamp_slug}{chat_part}.md"
+            outbox_dir = self.bridge_dir / "outbox"
+            outbox_dir.mkdir(parents=True, exist_ok=True)
+            local_file = outbox_dir / fname
+            drive_rel = f"outbox/{fname}"
+            header_lines = [
+                f"# {subject}",
+                f"- **Timestamp (UTC):** {ts_iso}",
+                f"- **Direction:** AntiGem -> Gemini",
+                f"- **Sender:** You (Bridger UI)",
+                f"- **Tag:** `{tag}`",
+                f"- **Chat:** `{chat or 'global'}`",
+                f"- **Project:** `{project or 'none'}`",
+                f"- **Subject:** {subject}",
+                "",
+                "---",
+                "",
+                message_clean,
+                "",
+            ]
+            local_file.write_text("\n".join(header_lines), encoding="utf-8")
+
+            rclone_bin = shutil.which("rclone")
+            if not rclone_bin:
+                drive_result = {"ok": False, "local_file": str(local_file), "detail": "rclone not found on PATH"}
+                overall_ok = False
+                details.append("Drive: rclone missing")
+            else:
+                remote_dest = f"{self.rclone_remote}:{self.drive_bridge_dir}/outbox/{fname}"
+                try:
+                    proc = subprocess.run(
+                        [rclone_bin, "copyto", str(local_file), remote_dest, "--quiet"],
+                        capture_output=True,
+                        text=True,
+                        timeout=30,
+                    )
+                    if proc.returncode == 0:
+                        drive_result = {"ok": True, "remote": remote_dest, "detail": f"Uploaded to {remote_dest}"}
+                        details.append(f"Drive: {fname}")
+                    else:
+                        err = (proc.stderr or proc.stdout or f"rclone exit {proc.returncode}").strip()
+                        drive_result = {"ok": False, "remote": remote_dest, "detail": err[:300]}
+                        overall_ok = False
+                        details.append(f"Drive error: {err[:140]}")
+                except Exception as exc:
+                    drive_result = {"ok": False, "detail": str(exc)}
+                    overall_ok = False
+                    details.append(f"Drive error: {exc}")
+
+        if delivery in ("email", "both"):
+            gmail_push = self.bridge_dir / "gmail_push.py"
+            if not gmail_push.is_file():
+                email_result = {"ok": False, "detail": f"gmail_push.py not found at {gmail_push}"}
+                overall_ok = False
+                details.append("Email: gmail_push.py missing")
+            else:
+                body_text = f"Project: {project}\n\n{message_clean}" if project else message_clean
+                cmd = [
+                    sys.executable,
+                    str(gmail_push),
+                    "--strict",
+                    "--tag",
+                    tag,
+                    "--subject-suffix",
+                    suffix,
+                    "--body",
+                    body_text,
+                    "--env-file",
+                    str(self.bridge_dir / ".env"),
+                ]
+                if chat:
+                    cmd.extend(["--chat", chat])
+                try:
+                    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=30)
+                    out_txt = "\n".join(x.strip() for x in (proc.stdout, proc.stderr) if x.strip())
+                    if proc.returncode == 0:
+                        email_result = {"ok": True, "detail": out_txt or "Sent via Gmail"}
+                        details.append("Email: sent")
+                    else:
+                        email_result = {"ok": False, "detail": out_txt or f"gmail_push exited {proc.returncode}"}
+                        overall_ok = False
+                        details.append(f"Email error: {(out_txt or str(proc.returncode))[:160]}")
+                except Exception as exc:
+                    email_result = {"ok": False, "detail": str(exc)}
+                    overall_ok = False
+                    details.append(f"Email error: {exc}")
+
+        record = bridge_log.append_message(
+            {
+                "ts": ts_iso,
+                "direction": "to_gemini",
+                "source": "user_ui",
+                "sender": "You",
+                "tag": tag,
+                "chat": chat,
+                "project": project,
+                "subject": subject,
+                "message": message_clean,
+                "delivery": delivery,
+                "drive_file": drive_rel,
+                "ok": overall_ok,
+                "status_detail": " · ".join(details) if details else "Logged",
+            },
+            bridge_dir=self.bridge_dir,
+        )
+        return (200 if overall_ok else 502), {
+            "ok": overall_ok,
+            "delivery_used": delivery,
+            "email": email_result,
+            "drive": drive_result,
+            "record": record,
+            "error": None if overall_ok else (" · ".join(details) or "Delivery failed"),
+        }
+
+    def get_harness(
+        self,
+        *,
+        mode: str = "all",
+        status: str = "all",
+        query: str = "",
+        limit: int = 120,
+        fresh: bool = False,
+    ) -> dict:
+        tasks = [t for t in self._scan_tasks() if t["mode"] in ("bash", "mcp")]
+        seen_names = {t["filename"] for t in tasks}
+
+        notes_ok, note_entries = self._get_harness_note_entries(fresh=fresh)
+        for ne in note_entries:
+            if ne["filename"] not in seen_names:
+                tasks.append(ne)
+                seen_names.add(ne["filename"])
+
+        tasks.sort(key=lambda x: (int(x.get("epoch_ms") or 0), str(x.get("filename") or "")), reverse=True)
+
+        mode_f = mode.strip().lower()
+        status_f = status.strip().lower()
+        q_f = query.strip().casefold()
+
+        filtered: list[dict] = []
+        for item in tasks:
+            if mode_f in ("bash", "mcp") and item.get("mode") != mode_f:
+                continue
+            if status_f in ("running", "queued", "ok", "error") and item.get("status") != status_f:
+                continue
+            if q_f:
+                hay = " ".join(
+                    [
+                        str(item.get("filename") or ""),
+                        str(item.get("title") or ""),
+                        str(item.get("project") or ""),
+                        str(item.get("chat") or ""),
+                        str(item.get("input_raw") or ""),
+                        str(item.get("output_raw") or ""),
+                    ]
+                ).casefold()
+                if q_f not in hay:
+                    continue
+            filtered.append(item)
+
+        if limit > 0:
+            filtered = filtered[:limit]
+
+        watcher_running, tmux_tail = self._watcher_tmux_status()
+        return {
+            "ok": True,
+            "items": filtered,
+            "total": len(tasks),
+            "notes_reachable": notes_ok,
+            "watcher_running": watcher_running,
+            "tmux_tail": tmux_tail,
+        }
+
+    def _extract_referenced_chat_ids(self, tasks: list[dict]) -> dict[str, list[dict]]:
+        refs: dict[str, list[dict]] = {}
+        for t in tasks:
+            if t.get("mode") != "mcp" or not t.get("mcp_calls"):
+                continue
+            for call in t["mcp_calls"]:
+                args = call.get("args")
+                if not isinstance(args, dict):
+                    continue
+                cid = str(args.get("id") or "").strip()
+                if cid and len(cid) >= 8:
+                    refs.setdefault(cid, []).append(t)
+        return refs
+
+    def get_agent_chats(self, *, scope: str = "bridge", agent: str = "all", query: str = "", fresh: bool = False) -> dict:
+        tasks = self._scan_tasks()
+        messages = bridge_log.read_messages(self.bridge_dir, limit=400, newest_first=False)
+        jarvis_ok, jarvis_chats, _ = self._get_jarvis_chats(fresh=fresh)
+
+        ref_map = self._extract_referenced_chat_ids(tasks)
+        agent_tasks = [t for t in tasks if t["mode"] == "agent"]
+        tasks_by_jarvis_title = {t["jarvis_title"].casefold(): t for t in agent_tasks}
+
+        threads: list[dict] = []
+        matched_task_files: set[str] = set()
+
+        # 1. Jarvis live chats
+        for jc in jarvis_chats:
+            cid = str(jc.get("id") or "")
+            title = str(jc.get("title") or "Conversation")
+            proj = str(jc.get("project") or "")
+            j_agent = str(jc.get("agent") or "agy").lower()
+            linked_task = tasks_by_jarvis_title.get(title.casefold())
+            if linked_task:
+                matched_task_files.add(linked_task["filename"])
+            referenced_tasks = ref_map.get(cid, [])
+
+            is_bridge = (
+                title.casefold().startswith("[gemini]")
+                or "gemini-bridge" in proj.casefold()
+                or "gemini bridge" in proj.casefold()
+                or bool(linked_task)
+                or bool(referenced_tasks)
+            )
+            slug = (linked_task or {}).get("chat") or ""
+            preview = ""
+            if referenced_tasks:
+                preview = f"Referenced by {referenced_tasks[0]['filename']}"
+            elif linked_task:
+                preview = (linked_task.get("output_raw") or linked_task.get("input_raw") or "")[:160]
+            else:
+                preview = f"Project: {proj}" if proj else "AntiGem chat"
+
+            threads.append(
+                {
+                    "thread_id": f"jarvis:{cid}",
+                    "kind": "jarvis_chat",
+                    "raw_id": cid,
+                    "title": title,
+                    "agent": j_agent,
+                    "project": proj,
+                    "chat_slug": slug,
+                    "running": bool(jc.get("running")),
+                    "on_screen": bool(jc.get("on_screen")),
+                    "updated_label": str(jc.get("updated") or ""),
+                    "epoch_ms": int((linked_task or {}).get("epoch_ms") or 0),
+                    "is_bridge": is_bridge,
+                    "preview": preview,
+                    "task_filename": (linked_task or {}).get("filename") or "",
+                }
+            )
+
+        # 2. Agent bridge tasks (# MODE: agent) not already covered as a live jarvis chat (or claude/codex/opencode)
+        for t in agent_tasks:
+            if t["filename"] in matched_task_files:
+                continue
+            threads.append(
+                {
+                    "thread_id": f"task:{t['filename']}",
+                    "kind": "agent_task",
+                    "raw_id": t["filename"],
+                    "title": t["title"],
+                    "agent": t["agent"],
+                    "project": t["project"],
+                    "chat_slug": t["chat"],
+                    "running": t["status"] in ("running", "queued"),
+                    "on_screen": False,
+                    "updated_label": t["timestamp_utc"],
+                    "epoch_ms": int(t["epoch_ms"]),
+                    "is_bridge": True,
+                    "preview": (t.get("output_raw") or t.get("input_raw") or "")[:160],
+                    "task_filename": t["filename"],
+                    "exit_code": t.get("exit_code"),
+                }
+            )
+
+        # 3. Chat-slug unified threads (# CHAT: <slug> across tasks + bridge_messages)
+        slug_groups: dict[str, dict] = {}
+        for t in tasks:
+            slug = str(t.get("chat") or "").strip()
+            if not slug:
+                continue
+            grp = slug_groups.setdefault(
+                slug,
+                {"tasks": [], "messages": [], "epoch_ms": 0, "agents": set(), "projects": set()},
+            )
+            grp["tasks"].append(t)
+            grp["epoch_ms"] = max(grp["epoch_ms"], int(t.get("epoch_ms") or 0))
+            if t.get("agent") and t["agent"] != "none":
+                grp["agents"].add(t["agent"])
+            if t.get("project"):
+                grp["projects"].add(t["project"])
+
+        for m in messages:
+            slug = str(m.get("chat") or "").strip()
+            if not slug:
+                continue
+            grp = slug_groups.setdefault(
+                slug,
+                {"tasks": [], "messages": [], "epoch_ms": 0, "agents": set(), "projects": set()},
+            )
+            grp["messages"].append(m)
+            grp["epoch_ms"] = max(grp["epoch_ms"], int(m.get("epoch_ms") or 0))
+            if m.get("project"):
+                grp["projects"].add(m["project"])
+
+        slug_threads: list[dict] = []
+        for slug, grp in slug_groups.items():
+            last_msg = grp["messages"][-1] if grp["messages"] else None
+            last_task = grp["tasks"][0] if grp["tasks"] else None
+            preview = (
+                str(last_msg.get("message") or "")[:140]
+                if last_msg
+                else str((last_task or {}).get("output_raw") or (last_task or {}).get("input_raw") or "")[:140]
+            )
+            slug_threads.append(
+                {
+                    "thread_id": f"slug:{slug}",
+                    "kind": "chat_slug",
+                    "raw_id": slug,
+                    "title": f"#{slug}",
+                    "agent": ", ".join(sorted(grp["agents"])) or "multi",
+                    "project": ", ".join(sorted(grp["projects"]))[:60],
+                    "chat_slug": slug,
+                    "running": any(t["status"] == "running" for t in grp["tasks"]),
+                    "on_screen": False,
+                    "updated_label": _utc_iso(grp["epoch_ms"] / 1000.0) if grp["epoch_ms"] else "",
+                    "epoch_ms": grp["epoch_ms"],
+                    "is_bridge": True,
+                    "preview": preview or f"{len(grp['tasks'])} tasks · {len(grp['messages'])} messages",
+                    "message_count": len(grp["messages"]),
+                    "task_count": len(grp["tasks"]),
+                }
+            )
+        slug_threads.sort(key=lambda th: int(th.get("epoch_ms") or 0), reverse=True)
+        threads.extend(slug_threads)
+
+        scope_f = scope.strip().lower()
+        agent_f = agent.strip().lower()
+        q_f = query.strip().casefold()
+
+        filtered: list[dict] = []
+        for th in threads:
+            if scope_f == "bridge" and not th["is_bridge"]:
+                continue
+            elif scope_f == "slugs" and th["kind"] != "chat_slug":
+                continue
+            elif scope_f == "tasks" and th["kind"] != "agent_task":
+                continue
+            elif scope_f == "jarvis" and th["kind"] != "jarvis_chat":
+                continue
+
+            if agent_f != "all" and agent_f not in str(th.get("agent") or "").lower():
+                continue
+
+            if q_f:
+                hay = " ".join(
+                    [
+                        str(th.get("title") or ""),
+                        str(th.get("project") or ""),
+                        str(th.get("chat_slug") or ""),
+                        str(th.get("preview") or ""),
+                        str(th.get("agent") or ""),
+                    ]
+                ).casefold()
+                if q_f not in hay:
+                    continue
+            filtered.append(th)
+
+        # Keep Jarvis chats in their live order first when epoch_ms is 0, else sort newest
+        return {
+            "ok": True,
+            "jarvis_reachable": jarvis_ok,
+            "threads": filtered,
+        }
+
+    def get_agent_chat_detail(self, thread_id: str, fresh: bool = False) -> tuple[int, dict]:
+        tasks = self._scan_tasks()
+        all_messages = bridge_log.read_messages(self.bridge_dir, limit=500, newest_first=False)
+
+        if thread_id.startswith("jarvis:"):
+            cid = thread_id[len("jarvis:") :]
+            try:
+                info = self.mcp.call_tool("jarvis_mcp", "jarvis_get_chat", {"id": cid}, timeout=6.0, cache_ttl=2.0, fresh=fresh)
+                hist = self.mcp.call_tool(
+                    "jarvis_mcp",
+                    "jarvis_read_chat",
+                    {"id": cid, "limit": 50, "from_end": True, "role": "all", "include_tools": True, "max_chars": 30000},
+                    timeout=8.0,
+                    cache_ttl=2.0,
+                    fresh=fresh,
+                )
+            except Exception as exc:
+                return 502, {"ok": False, "error": f"Cannot load Jarvis chat {cid}: {exc}"}
+
+            title = str(info.get("title") or "Conversation")
+            agent_name = str(info.get("agent") or "agy")
+            project = str(info.get("project") or "")
+            running = bool(info.get("running"))
+            is_gemini_chat = title.casefold().startswith("[gemini]") or "gemini" in project.casefold()
+
+            raw_msgs = list(hist.get("messages") or [])
+            if hist.get("order") == "newest_first":
+                raw_msgs.reverse()
+
+            ref_tasks = self._extract_referenced_chat_ids(tasks).get(cid, [])
+            linked_task = next((t for t in tasks if t["mode"] == "agent" and t["jarvis_title"].casefold() == title.casefold()), None)
+            chat_slug = (linked_task or {}).get("chat") or ""
+
+            bubbles: list[dict] = []
+            for idx, m in enumerate(raw_msgs):
+                role = str(m.get("role") or "user")
+                text = str(m.get("text") or "")
+                speaker = "agent" if role == "assistant" else ("gemini" if (is_gemini_chat or "gemini" in text[:160].lower()) else "user")
+                bubbles.append(
+                    {
+                        "id": f"jmsg:{idx}",
+                        "speaker": speaker,
+                        "sender_label": f"Agent ({agent_name})" if speaker == "agent" else ("Gemini / Bridge" if speaker == "gemini" else "You"),
+                        "time_label": str(m.get("time") or ""),
+                        "text": text,
+                        "cut": bool(m.get("cut")),
+                        "tools": m.get("tools") or [],
+                        "meta": {},
+                    }
+                )
+
+            # Append related bridge callbacks
+            for cb in all_messages:
+                cb_proj = str(cb.get("project") or "").casefold()
+                cb_chat = str(cb.get("chat") or "")
+                if (chat_slug and cb_chat == chat_slug) or (project and project.casefold() in cb_proj):
+                    bubbles.append(
+                        {
+                            "id": cb["id"],
+                            "speaker": "callback",
+                            "sender_label": f"{cb['sender']} -> [{cb['tag']}{':' + cb_chat if cb_chat else ''}]",
+                            "time_label": cb["ts"],
+                            "text": cb["message"],
+                            "tools": [],
+                            "meta": {
+                                "delivery": cb.get("delivery"),
+                                "ok": cb.get("ok"),
+                                "subject": cb.get("subject"),
+                                "status_detail": cb.get("status_detail"),
+                            },
+                        }
+                    )
+
+            return 200, {
+                "ok": True,
+                "thread": {
+                    "thread_id": thread_id,
+                    "kind": "jarvis_chat",
+                    "raw_id": cid,
+                    "title": title,
+                    "agent": agent_name,
+                    "project": project,
+                    "chat_slug": chat_slug,
+                    "running": running,
+                    "waiting_permissions": info.get("waiting_permissions"),
+                    "can_reply": not running,
+                    "can_open": True,
+                    "linked_task": (linked_task or {}).get("filename") or "",
+                    "referenced_by": [rt["filename"] for rt in ref_tasks],
+                },
+                "bubbles": bubbles,
+            }
+
+        if thread_id.startswith("task:"):
+            fname = thread_id[len("task:") :]
+            task = next((t for t in tasks if t["filename"] == fname), None)
+            if not task:
+                return 404, {"ok": False, "error": f"Task {fname} not found"}
+
+            bubbles = [
+                {
+                    "id": f"task-in:{fname}",
+                    "speaker": "gemini",
+                    "sender_label": "Gemini (Bridge Inbox)",
+                    "time_label": task["timestamp_utc"],
+                    "text": task["input_raw"] or "(empty prompt)",
+                    "tools": [],
+                    "meta": {
+                        "mode": task["mode"],
+                        "agent": task["agent"],
+                        "project": task["project"],
+                        "chat": task["chat"],
+                        "hop": task["hop"],
+                        "batch": f"{task['batch_id']} ({task['batch_total']})" if task["batch_id"] else "",
+                    },
+                }
+            ]
+            if task["output_raw"] or task["status"] in ("ok", "error"):
+                bubbles.append(
+                    {
+                        "id": f"task-out:{fname}",
+                        "speaker": "agent",
+                        "sender_label": f"Agent ({task['agent']})",
+                        "time_label": task["timestamp_utc"],
+                        "text": task["output_raw"] or "(no output captured)",
+                        "tools": [],
+                        "meta": {
+                            "exit_code": task["exit_code"],
+                            "outbox_file": task["outbox_file"],
+                            "workdir": task["workdir"],
+                        },
+                    }
+                )
+            if task["chat"]:
+                for cb in all_messages:
+                    if cb.get("chat") == task["chat"]:
+                        bubbles.append(
+                            {
+                                "id": cb["id"],
+                                "speaker": "callback",
+                                "sender_label": f"{cb['sender']} -> [{cb['tag']}:{cb['chat']}]",
+                                "time_label": cb["ts"],
+                                "text": cb["message"],
+                                "tools": [],
+                                "meta": {"ok": cb.get("ok"), "delivery": cb.get("delivery")},
+                            }
+                        )
+
+            return 200, {
+                "ok": True,
+                "thread": {
+                    "thread_id": thread_id,
+                    "kind": "agent_task",
+                    "raw_id": fname,
+                    "title": task["title"],
+                    "agent": task["agent"],
+                    "project": task["project"],
+                    "chat_slug": task["chat"],
+                    "running": task["status"] in ("running", "queued"),
+                    "can_reply": False,
+                    "can_open": False,
+                },
+                "bubbles": bubbles,
+            }
+
+        if thread_id.startswith("slug:"):
+            slug = thread_id[len("slug:") :]
+            slug_tasks = sorted([t for t in tasks if t.get("chat") == slug], key=lambda x: int(x.get("epoch_ms") or 0))
+            slug_msgs = [m for m in all_messages if m.get("chat") == slug]
+
+            events: list[tuple[int, dict]] = []
+            for t in slug_tasks:
+                ep = int(t.get("epoch_ms") or 0)
+                events.append(
+                    (
+                        ep,
+                        {
+                            "id": f"slug-in:{t['filename']}",
+                            "speaker": "gemini",
+                            "sender_label": f"Gemini -> {t['filename']} ({t['mode']})",
+                            "time_label": t["timestamp_utc"],
+                            "text": t["input_raw"] or "(empty)",
+                            "tools": [],
+                            "meta": {"mode": t["mode"], "agent": t["agent"], "hop": t["hop"], "project": t["project"]},
+                        },
+                    )
+                )
+                if t["output_raw"] or t["status"] in ("ok", "error"):
+                    events.append(
+                        (
+                            ep + 1,
+                            {
+                                "id": f"slug-out:{t['filename']}",
+                                "speaker": "agent",
+                                "sender_label": f"AntiGem ({t['agent'] if t['agent'] != 'none' else t['mode']})",
+                                "time_label": t["timestamp_utc"],
+                                "text": t["output_raw"] or "(no output)",
+                                "tools": [],
+                                "meta": {"exit_code": t["exit_code"], "outbox_file": t["outbox_file"]},
+                            },
+                        )
+                    )
+
+            for m in slug_msgs:
+                events.append(
+                    (
+                        int(m.get("epoch_ms") or 0),
+                        {
+                            "id": m["id"],
+                            "speaker": "callback",
+                            "sender_label": f"{m['sender']} -> [{m['tag']}:{slug}]",
+                            "time_label": m["ts"],
+                            "text": m["message"],
+                            "tools": [],
+                            "meta": {"delivery": m.get("delivery"), "ok": m.get("ok"), "subject": m.get("subject")},
+                        },
+                    )
+                )
+
+            events.sort(key=lambda pair: pair[0])
+            return 200, {
+                "ok": True,
+                "thread": {
+                    "thread_id": thread_id,
+                    "kind": "chat_slug",
+                    "raw_id": slug,
+                    "title": f"#{slug}",
+                    "agent": "bridge",
+                    "project": "",
+                    "chat_slug": slug,
+                    "running": any(t["status"] == "running" for t in slug_tasks),
+                    "can_reply": False,
+                    "can_open": False,
+                },
+                "bubbles": [b for _, b in events],
+            }
+
+        return 404, {"ok": False, "error": f"Unknown thread_id: {thread_id}"}
+
+    def send_to_agent_chat(self, thread_id: str, payload: dict) -> tuple[int, dict]:
+        if not thread_id.startswith("jarvis:"):
+            return 400, {"ok": False, "error": "Replies are only supported for live Jarvis agent chats."}
+        cid = thread_id[len("jarvis:") :]
+        msg = str(payload.get("message") or "").strip()
+        if not msg:
+            return 400, {"ok": False, "error": "Message is required."}
+        reason = str(payload.get("reason") or "user_named_this_chat").strip()
+        if reason not in ("user_named_this_chat", "continues_that_chats_work"):
+            reason = "user_named_this_chat"
+
+        try:
+            info = self.mcp.call_tool("jarvis_mcp", "jarvis_get_chat", {"id": cid}, timeout=6.0, fresh=True)
+            if info.get("running"):
+                return 409, {"ok": False, "error": "This agent chat is currently running. Wait for it to finish before sending another message."}
+            res = self.mcp.call_tool(
+                "jarvis_mcp",
+                "jarvis_send_to_chat",
+                {"id": cid, "message": msg, "reason": reason},
+                timeout=8.0,
+                fresh=True,
+            )
+            return 200, {"ok": True, "chat_id": cid, "result": res}
+        except Exception as exc:
+            return 502, {"ok": False, "error": str(exc)}
+
+    def open_agent_chat(self, thread_id: str) -> tuple[int, dict]:
+        if not thread_id.startswith("jarvis:"):
+            return 400, {"ok": False, "error": "Only live Jarvis chats can be opened in AntiGem."}
+        cid = thread_id[len("jarvis:") :]
+        try:
+            res = self.mcp.call_tool("jarvis_mcp", "jarvis_open_chat", {"id": cid}, timeout=6.0, fresh=True)
+            return 200, {"ok": True, "result": res}
+        except Exception as exc:
+            return 502, {"ok": False, "error": str(exc)}
+
+    def start_watcher(self) -> tuple[int, dict]:
+        running, _ = self._watcher_tmux_status()
+        if running:
+            return 200, {"ok": True, "already_running": True, "message": "Watcher tmux session 'antigem-bridge' is already running."}
+        tmux_bin = shutil.which("tmux")
+        watcher = self.bridge_dir / "antigem_watcher.sh"
+        if not tmux_bin:
+            return 500, {"ok": False, "error": "tmux is not installed."}
+        if not watcher.is_file():
+            return 500, {"ok": False, "error": f"Watcher not found at {watcher}"}
+        home = os.path.expanduser("~")
+        cmd_str = f"WORKSPACE_DIR={home} LOCAL_BRIDGE_DIR={self.bridge_dir} {watcher}"
+        proc = subprocess.run([tmux_bin, "new", "-d", "-s", "antigem-bridge", cmd_str], capture_output=True, text=True, timeout=8)
+        if proc.returncode != 0:
+            return 500, {"ok": False, "error": (proc.stderr or proc.stdout or "Failed to start tmux session").strip()}
+        return 200, {"ok": True, "already_running": False, "message": "Started 'antigem-bridge' tmux session."}
+
+
+def make_handler(backend: BridgerBackend) -> type[BaseHTTPRequestHandler]:
+    class BridgerRequestHandler(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def log_message(self, format: str, *args: object) -> None:  # noqa: A002
+            sys.stderr.write(f"[bridger_ui_server] {self.address_string()} - {format % args}\n")
+
+        def _send_json(self, status: int, body: dict) -> None:
+            raw = json.dumps(body, ensure_ascii=False).encode("utf-8")
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Length", str(len(raw)))
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("Access-Control-Allow-Origin", "*")
+            self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+            self.send_header("Access-Control-Allow-Headers", "Content-Type")
+            self.end_headers()
+            self.wfile.write(raw)
+
+        def _read_json_body(self) -> tuple[dict | None, str | None]:
+            try:
+                length = int(self.headers.get("Content-Length") or "0")
+            except ValueError:
+                return None, "Invalid Content-Length header"
+            if length <= 0 or length > 2 * 1024 * 1024:
+                return None, "Request body empty or too large"
+            raw = self.rfile.read(length)
+            try:
+                obj = json.loads(raw.decode("utf-8"))
+            except ValueError as exc:
+                return None, f"Invalid JSON: {exc}"
+            if not isinstance(obj, dict):
+                return None, "JSON body must be an object"
+            return obj, None
+
+        def do_OPTIONS(self) -> None:  # noqa: N802
+            self.send_response(HTTPStatus.NO_CONTENT)
+            self.send_header("Access-Control-Allow-Origin", "*")
+            self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+            self.send_header("Access-Control-Allow-Headers", "Content-Type")
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+
+        def do_GET(self) -> None:  # noqa: N802
+            parsed = urllib.parse.urlparse(self.path)
+            path = parsed.path
+            qs = urllib.parse.parse_qs(parsed.query)
+            fresh = (qs.get("fresh", ["0"])[0] == "1")
+
+            try:
+                if path == "/api/health":
+                    self._send_json(
+                        200,
+                        {
+                            "ok": True,
+                            "service": "bridger_ui_server",
+                            "version": "1.0.0",
+                            "pid": os.getpid(),
+                            "time_utc": _utc_iso(),
+                        },
+                    )
+                    return
+
+                if path == "/api/status":
+                    self._send_json(200, backend.get_status(fresh=fresh))
+                    return
+
+                if path == "/api/messages":
+                    chat = qs.get("chat", [""])[0]
+                    limit = int(qs.get("limit", ["120"])[0] or 120)
+                    self._send_json(200, backend.get_messages(chat=chat, limit=limit))
+                    return
+
+                if path == "/api/harness":
+                    mode = qs.get("mode", ["all"])[0]
+                    status = qs.get("status", ["all"])[0]
+                    q = qs.get("q", [""])[0]
+                    limit = int(qs.get("limit", ["120"])[0] or 120)
+                    self._send_json(
+                        200,
+                        backend.get_harness(mode=mode, status=status, query=q, limit=limit, fresh=fresh),
+                    )
+                    return
+
+                if path == "/api/agent-chats":
+                    scope = qs.get("scope", ["bridge"])[0]
+                    agent = qs.get("agent", ["all"])[0]
+                    q = qs.get("q", [""])[0]
+                    self._send_json(
+                        200,
+                        backend.get_agent_chats(scope=scope, agent=agent, query=q, fresh=fresh),
+                    )
+                    return
+
+                if path.startswith("/api/agent-chats/"):
+                    thread_id = urllib.parse.unquote(path[len("/api/agent-chats/") :])
+                    code, data = backend.get_agent_chat_detail(thread_id, fresh=fresh)
+                    self._send_json(code, data)
+                    return
+
+                self._send_json(404, {"ok": False, "error": f"Not found: {path}"})
+            except Exception as exc:
+                self._send_json(500, {"ok": False, "error": str(exc)})
+
+        def do_POST(self) -> None:  # noqa: N802
+            parsed = urllib.parse.urlparse(self.path)
+            path = parsed.path
+
+            try:
+                if path == "/api/watcher/start":
+                    code, data = backend.start_watcher()
+                    self._send_json(code, data)
+                    return
+
+                if path.startswith("/api/agent-chats/") and path.endswith("/open"):
+                    thread_id = urllib.parse.unquote(path[len("/api/agent-chats/") : -len("/open")])
+                    code, data = backend.open_agent_chat(thread_id)
+                    self._send_json(code, data)
+                    return
+
+                payload, err = self._read_json_body()
+                if err or payload is None:
+                    self._send_json(400, {"ok": False, "error": err or "Bad request"})
+                    return
+
+                if path == "/api/send-to-gemini":
+                    code, data = backend.send_to_gemini(payload)
+                    self._send_json(code, data)
+                    return
+
+                if path.startswith("/api/agent-chats/") and path.endswith("/send"):
+                    thread_id = urllib.parse.unquote(path[len("/api/agent-chats/") : -len("/send")])
+                    code, data = backend.send_to_agent_chat(thread_id, payload)
+                    self._send_json(code, data)
+                    return
+
+                self._send_json(404, {"ok": False, "error": f"Not found: {path}"})
+            except Exception as exc:
+                self._send_json(500, {"ok": False, "error": str(exc)})
+
+    return BridgerRequestHandler
+
+
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description="Local HTTP API server for the Bridger Mini App.")
+    parser.add_argument("--host", default=DEFAULT_HOST)
+    parser.add_argument("--port", type=int, default=DEFAULT_PORT)
+    parser.add_argument("--bridge-dir", default=os.environ.get("LOCAL_BRIDGE_DIR") or bridge_log.DEFAULT_BRIDGE_DIR)
+    parser.add_argument("--mcp-config", default=os.environ.get("ANTIGEM_MCP_CONFIG") or DEFAULT_MCP_CONFIG)
+    parser.add_argument("--projects-root", default=os.environ.get("ANTIGEM_PROJECTS_ROOT") or DEFAULT_PROJECTS_ROOT)
+    parser.add_argument("--remote", default=os.environ.get("RCLONE_REMOTE") or "gdrive")
+    parser.add_argument("--drive-dir", default=os.environ.get("DRIVE_BRIDGE_DIR") or "AntiGem_Bridge")
+    return parser.parse_args(argv)
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = parse_args(argv)
+    backend = BridgerBackend(
+        bridge_dir=Path(os.path.expanduser(args.bridge_dir)),
+        mcp_config_path=Path(os.path.expanduser(args.mcp_config)),
+        projects_root=Path(os.path.expanduser(args.projects_root)),
+        rclone_remote=args.remote,
+        drive_bridge_dir=args.drive_dir,
+    )
+    server = ThreadingHTTPServer((args.host, args.port), make_handler(backend))
+    sys.stderr.write(f"[bridger_ui_server] Listening on http://{args.host}:{args.port} (bridge_dir={backend.bridge_dir})\n")
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        server.server_close()
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

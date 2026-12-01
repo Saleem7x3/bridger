@@ -6,23 +6,67 @@ set -euo pipefail
 # dispatches up to MAX_WORKERS parallel workers (via AntiGem Chat UI or CLI),
 # and uploads results to outbox/.
 
+LOCAL_DIR="${LOCAL_BRIDGE_DIR:-$HOME/.antigem_bridge}"
+ENV_FILE="${BRIDGE_ENV_FILE:-$LOCAL_DIR/.env}"
+
+_load_env_defaults() {
+  local env_path="$1"
+  [[ -f "$env_path" ]] || return 0
+  local raw="" key="" val=""
+  while IFS= read -r raw || [[ -n "$raw" ]]; do
+    raw="${raw%$'\r'}"
+    raw="${raw#"${raw%%[![:space:]]*}"}"
+    [[ -z "$raw" || "$raw" == \#* ]] && continue
+    [[ "$raw" == export\ * ]] && raw="${raw#export }"
+    [[ "$raw" != *=* ]] && continue
+    key="${raw%%=*}"
+    val="${raw#*=}"
+    key="${key%"${key##*[![:space:]]}"}"
+    val="${val#"${val%%[![:space:]]*}"}"
+    val="${val%"${val##*[![:space:]]}"}"
+    if [[ ${#val} -ge 2 ]]; then
+      if [[ ( "${val:0:1}" == '"' && "${val: -1}" == '"' ) || ( "${val:0:1}" == "'" && "${val: -1}" == "'" ) ]]; then
+        val="${val:1:${#val}-2}"
+      fi
+    fi
+    case "$key" in
+      REPLY_MODE)    if [[ -z "${REPLY_MODE:-}" ]]; then REPLY_MODE="${val,,}"; fi ;;
+      AGENT_BIN)     if [[ -z "${AGENT_BIN:-}" ]]; then AGENT_BIN="${val,,}"; fi ;;
+      POLL_INTERVAL) if [[ -z "${POLL_INTERVAL:-}" ]]; then POLL_INTERVAL="$val"; fi ;;
+      MAX_WORKERS)   if [[ -z "${MAX_WORKERS:-}" ]]; then MAX_WORKERS="$val"; fi ;;
+    esac
+  done < "$env_path"
+}
+
+_load_env_defaults "$ENV_FILE"
+
 REMOTE_NAME="${RCLONE_REMOTE:-gdrive}"
 BRIDGE_ROOT="${DRIVE_BRIDGE_DIR:-AntiGem_Bridge}"
 POLL_INTERVAL="${POLL_INTERVAL:-10}"
-LOCAL_DIR="${LOCAL_BRIDGE_DIR:-$HOME/.antigem_bridge}"
 WORKSPACE_DIR="${WORKSPACE_DIR:-$HOME}"
 
-# Supported agent commands (override with AGENT_BIN env var):
-#   claude  -> claude -p "<prompt>"
-#   codex   -> codex exec "<prompt>"
-#   agy     -> jarvis_runner.py (UI-only mode; zero headless CLI fallback)
-#   opencode-> opencode run "<prompt>"
+# Supported reply modes (drive | email | both; default: drive)
+REPLY_MODE="${REPLY_MODE:-drive}"
+REPLY_MODE="${REPLY_MODE,,}"
+case "$REPLY_MODE" in
+  drive|email|both) ;;
+  *) REPLY_MODE="drive" ;;
+esac
+
+# Supported agent commands (override with AGENT_BIN env var or .env):
+#   claude   -> claude -p "<prompt>"
+#   codex    -> codex exec "<prompt>"
+#   agy      -> jarvis_runner.py (UI-only mode; zero headless CLI fallback)
+#   opencode -> opencode run "<prompt>"
 AGENT_BIN="${AGENT_BIN:-agy}"
 MAX_WORKERS="${MAX_WORKERS:-3}"
 SHOW_IN_UI="1"
 JARVIS_RUNNER="${JARVIS_RUNNER:-$LOCAL_DIR/jarvis_runner.py}"
 DIRECT_MCP_RUNNER="${DIRECT_MCP_RUNNER:-$LOCAL_DIR/direct_mcp_runner.py}"
 GMAIL_PUSH="${GMAIL_PUSH:-$LOCAL_DIR/gmail_push.py}"
+BRIDGER_UI_SERVER="${BRIDGER_UI_SERVER:-$LOCAL_DIR/bridger_ui_server.py}"
+BRIDGER_UI_PORT="${BRIDGER_UI_PORT:-8788}"
+BRIDGER_UI_AUTOSTART="${BRIDGER_UI_AUTOSTART:-1}"
 DEFAULT_BRIDGE_PROJECT="${DEFAULT_BRIDGE_PROJECT:-Gemini Bridge}"
 
 if ! [[ "$MAX_WORKERS" =~ ^[1-9][0-9]*$ ]]; then
@@ -48,9 +92,11 @@ parse_task_file() {
   local emitted_content=0
   local saw_header=0
 
+  local saw_reply=0
   TASK_MODE="agent"
   TASK_AGENT="$AGENT_BIN"
   TASK_PROJECT=""
+  TASK_REPLY="$REPLY_MODE"
   TASK_NOTIFY="none"
   TASK_CHAT=""
   TASK_HOP=""
@@ -69,8 +115,13 @@ parse_task_file() {
         TASK_MODE="${BASH_REMATCH[1],,}"
         saw_header=1
         continue
-      elif [[ "$line" =~ ^#[[:space:]]*AGENT:[[:space:]]*(agy|claude|AGY|CLAUDE)[[:space:]]*$ ]]; then
+      elif [[ "$line" =~ ^#[[:space:]]*AGENT:[[:space:]]*(agy|claude|codex|opencode|AGY|CLAUDE|CODEX|OPENCODE)[[:space:]]*$ ]]; then
         TASK_AGENT="${BASH_REMATCH[1],,}"
+        saw_header=1
+        continue
+      elif [[ "$line" =~ ^#[[:space:]]*REPLY:[[:space:]]*(drive|email|both|DRIVE|EMAIL|BOTH)[[:space:]]*$ ]]; then
+        TASK_REPLY="${BASH_REMATCH[1],,}"
+        saw_reply=1
         saw_header=1
         continue
       elif [[ "$line" =~ ^#[[:space:]]*PROJECT:[[:space:]]*(.+)$ ]]; then
@@ -82,6 +133,13 @@ parse_task_file() {
         fi
       elif [[ "$line" =~ ^#[[:space:]]*NOTIFY:[[:space:]]*(none|email|NONE|EMAIL)[[:space:]]*$ ]]; then
         TASK_NOTIFY="${BASH_REMATCH[1],,}"
+        if [[ "$saw_reply" -eq 0 ]]; then
+          if [[ "$TASK_NOTIFY" == "email" ]]; then
+            TASK_REPLY="both"
+          else
+            TASK_REPLY="drive"
+          fi
+        fi
         saw_header=1
         continue
       elif [[ "$line" =~ ^#[[:space:]]*CHAT:[[:space:]]*([a-zA-Z0-9_-]+)[[:space:]]*$ ]]; then
@@ -254,6 +312,7 @@ _has_agent_output() {
 }
 
 notify_task_email() {
+  local push_rc=0
   local base_name="$1"
   local outbox_file="$2"
   local task_project="$3"
@@ -269,7 +328,7 @@ notify_task_email() {
 
   if [[ ! -f "$GMAIL_PUSH" ]]; then
     echo "[AntiGem Bridge] Warning: gmail_push.py not found at $GMAIL_PUSH; skipping email notification" >&2
-    return 0
+    return 1
   fi
 
   local summary_tmp
@@ -309,9 +368,9 @@ notify_task_email() {
     if [[ -n "$task_chat" ]]; then
       gmail_args+=(--chat "$task_chat")
     fi
-    python3 "$GMAIL_PUSH" "${gmail_args[@]}" || true
+    python3 "$GMAIL_PUSH" "${gmail_args[@]}" || push_rc=$?
     rm -f "$summary_tmp"
-    return 0
+    return "$push_rc"
   fi
 
   local batch_dir="$LOCAL_DIR/batches/$batch_id"
@@ -360,6 +419,7 @@ record = {
     "chat": chat,
     "hop": hop,
     "timestamp": stamp,
+  return "$push_rc"
 }
 with open(tmp_item, "w", encoding="utf-8") as f:
     json.dump(record, f, indent=2)
@@ -454,6 +514,7 @@ process_task() {
   parse_task_file "$slot_file" "$prompt_tmp"
   task_mode="$TASK_MODE"
   task_agent="$TASK_AGENT"
+  task_reply="$TASK_REPLY"
   task_notify="$TASK_NOTIFY"
   task_chat="$TASK_CHAT"
   task_hop="$TASK_HOP"
@@ -556,29 +617,51 @@ process_task() {
     echo '```'
   } > "$out_file"
 
-  # Always upload full result to Drive outbox/ first (Drive stays the payload layer)
-  rclone copyto "$out_file" "$REMOTE_NAME:$BRIDGE_ROOT/outbox/$outbox_basename" --quiet || true
   rclone deletefile "$REMOTE_NAME:$BRIDGE_ROOT/running/$base_name" --quiet || true
   mv "$slot_file" "$LOCAL_DIR/done/$base_name"
   rmdir "$slot_dir" 2>/dev/null || true
 
-  if [[ "$task_notify" == "email" || "$exit_code" -ne 0 ]]; then
-    notify_task_email \
-      "$base_name" \
-      "$outbox_basename" \
-      "$task_project" \
-      "$display_agent" \
-      "$exit_code" \
-      "$task_hop" \
-      "$task_batch_id" \
-      "$task_batch_total" \
-      "$output" \
-      "$stamp" \
-      "$task_mode" \
-      "$task_chat"
-  fi
+  case "$task_reply" in
+    drive)
+      rclone copyto "$out_file" "$REMOTE_NAME:$BRIDGE_ROOT/outbox/$outbox_basename" --quiet || true
+      ;;
+    email)
+      if ! notify_task_email \
+        "$base_name" \
+        "$outbox_basename" \
+        "$task_project" \
+        "$display_agent" \
+        "$exit_code" \
+        "$task_hop" \
+        "$task_batch_id" \
+        "$task_batch_total" \
+        "$output" \
+        "$stamp" \
+        "$task_mode" \
+        "$task_chat"; then
+        echo "[AntiGem Bridge] Warning: email reply failed for $base_name; falling back to Drive outbox/" >&2
+        rclone copyto "$out_file" "$REMOTE_NAME:$BRIDGE_ROOT/outbox/$outbox_basename" --quiet || true
+      fi
+      ;;
+    both|*)
+      rclone copyto "$out_file" "$REMOTE_NAME:$BRIDGE_ROOT/outbox/$outbox_basename" --quiet || true
+      notify_task_email \
+        "$base_name" \
+        "$outbox_basename" \
+        "$task_project" \
+        "$display_agent" \
+        "$exit_code" \
+        "$task_hop" \
+        "$task_batch_id" \
+        "$task_batch_total" \
+        "$output" \
+        "$stamp" \
+        "$task_mode" \
+        "$task_chat" || true
+      ;;
+  esac
 
-  echo "[$stamp] Completed $base_name (mode: $task_mode, agent: $display_agent, exit $exit_code) -> outbox/$outbox_basename"
+  echo "[$stamp] Completed $base_name (mode: $task_mode, agent: $display_agent, reply: $task_reply, exit $exit_code) -> outbox/$outbox_basename"
 }
 
 worker_pids=()
@@ -596,8 +679,20 @@ prune_workers() {
   worker_pids=("${active[@]+"${active[@]}"}")
 }
 
+ensure_ui_server() {
+  [[ "$BRIDGER_UI_AUTOSTART" == "1" ]] || return 0
+  [[ -f "$BRIDGER_UI_SERVER" ]] || return 0
+  if python3 -c "import socket, sys; s=socket.socket(); s.settimeout(0.5); rc=s.connect_ex(('127.0.0.1', int(sys.argv[1]))); s.close(); sys.exit(0 if rc == 0 else 1)" "$BRIDGER_UI_PORT" 2>/dev/null; then
+    return 0
+  fi
+  nohup python3 "$BRIDGER_UI_SERVER" --port "$BRIDGER_UI_PORT" --bridge-dir "$LOCAL_DIR" >"$LOCAL_DIR/bridger_ui_server.log" 2>&1 &
+  echo "$!" > "$LOCAL_DIR/bridger_ui_server.pid"
+  echo "[AntiGem Bridge] Started Bridger UI server on http://127.0.0.1:$BRIDGER_UI_PORT (pid $!)"
+}
+
 if [[ "${ANTIGEM_WATCHER_SOURCE_ONLY:-0}" != "1" ]]; then
-  echo "[AntiGem Bridge] Watching $REMOTE_NAME:$BRIDGE_ROOT/inbox every ${POLL_INTERVAL}s (agent: $AGENT_BIN, max_workers: $MAX_WORKERS, show_in_ui: $SHOW_IN_UI, workspace: $WORKSPACE_DIR)"
+  ensure_ui_server
+  echo "[AntiGem Bridge] Watching $REMOTE_NAME:$BRIDGE_ROOT/inbox every ${POLL_INTERVAL}s (agent: $AGENT_BIN, reply_mode: $REPLY_MODE, max_workers: $MAX_WORKERS, show_in_ui: $SHOW_IN_UI, workspace: $WORKSPACE_DIR)"
 
   while true; do
     # Move new prompt files from Drive inbox/ to local inbox/

@@ -1,23 +1,25 @@
 ---
 name: bridger
-description: Asynchronous Google Drive & MCP bridge connecting cloud Gemini with local AntiGem agents across bash, direct MCP, and Jarvis UI execution modes.
+description: Turn any Drive-connected cloud chatbot (Gemini, Claude, ChatGPT) into a local autonomous agent connected to Antigravity, Claude Code, Codex, OpenCode, and AntiGem tools via Google Drive and optional Gmail notifications.
 ---
 
-# Bridger — AntiGem ↔ Cloud Gemini Bridge
+# Bridger — Cloud AI ↔ Local Agentic CLI Bridge
 
-Bridger connects cloud AI assistants (such as Gemini) to your local AntiGem environment on Android/Termux using an asynchronous Google Drive queue (`rclone`), local MCP servers (`127.0.0.1:8767`), and optional Gmail push notifications.
+Bridger connects any Drive-connected cloud AI chatbot (Gemini, Claude, ChatGPT) to local agentic CLIs (`agy`, `claude`, `codex`, `opencode`), shell scripts, and AntiGem MCP tools (`127.0.0.1:8767`) with zero VPS, port forwarding, or webhooks.
 
-## Bundled Scripts (`bridger/scripts/`)
+## Guided Setup Behavior (When a User Asks You to Set Up Bridger)
 
-- **`antigem_watcher.sh`** — Polls `gdrive:AntiGem_Bridge/inbox` for `.md`/`.txt` task files, supports parallel workers (`MAX_WORKERS`), dispatches `# MODE: bash | mcp | agent`, and uploads results to `outbox/`.
-- **`jarvis_runner.py`** — Talks to `jarvis_mcp` over Streamable HTTP JSON-RPC (`127.0.0.1:8767/jarvis`) for UI-visible AntiGem tasks, project-scoped workspaces (`Gemini Bridge - <project>`), and `"Stop polling"` backoff.
-- **`direct_mcp_runner.py`** — Zero-LLM runner for `# MODE: mcp` tasks targeting `android`, `browser`, `jarvis`, `notes`, and `extension_developer` MCP servers.
-- **`gmail_push.py`** — Sends status and alert notifications (`To-Gemini`, `AntiGem-Done`, `AntiGem-Alert`) with optional per-chat routing (`--chat <slug>`).
-- **`gemini_bridge_mcp.py`** — Stdio MCP server exposing `send_to_gemini` and `send_gemini_alert` tools to local agents.
-- **`ui_activity_logger.py`** — Logs `bash` and `mcp` task start/finish events into the AntiGem `Gemini Harness Log` note.
+1. Ask the user two quick questions before configuring `~/.antigem_bridge/.env`:
+   - **Default CLI:** Which local CLI should Bridger run by default — **Antigravity (`agy`)**, **Claude Code (`claude`)**, **Codex (`codex`)**, or **OpenCode (`opencode`)**?
+   - **Reply mode:** Should Bridger reply via **Google Drive only (`drive`, default)**, **Gmail (`email`)**, or **both (`both`)**?
+2. Check prerequisites (`rclone`, `tmux`, `python3`) and ask permission before installing any missing packages.
+3. Copy the scripts from `bridger/scripts/` into `~/.antigem_bridge/` without overwriting an existing `~/.antigem_bridge/.env`.
+4. Help the user sign in to Google Drive (`rclone config`, remote `gdrive`) using the **same Google account** as their cloud AI.
+5. Only if the user chose `email` or `both`, walk them through creating a 16-character Google App Password (see `bridger/setup-gmail.md`) and saving `GMAIL_ADDRESS`, `GMAIL_APP_PASSWORD`, and optional `GMAIL_TO_ADDRESS` in `~/.antigem_bridge/.env` (`chmod 600`).
+6. Optionally register `gemini_bridge_mcp.py` in the chosen CLI's MCP config (see `bridger/setup.md`) and start the `antigem-bridge` `tmux` session.
 
 ## Reference Guides
 
-- [Setup & Installation](bridger/setup.md) — `rclone`, `tmux`, `.env` configuration, and MCP registration.
-- [Task Protocol](bridger/protocol.md) — `# MODE`, `# PROJECT`, `# AGENT`, `# CHAT`, `# NOTIFY`, `# HOP`, and `# BATCH` headers.
-- [Gmail Push Setup](bridger/setup-gmail.md) — App Password and Gmail SMTP configuration.
+- [Setup & Multi-CLI Config](bridger/setup.md)
+- [Task Protocol (`# MODE`, `# AGENT`, `# REPLY`)](bridger/protocol.md)
+- [Gmail App Password Setup](bridger/setup-gmail.md)

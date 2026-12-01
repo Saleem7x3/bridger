@@ -126,6 +126,45 @@ def _normalize_chat(raw_chat: object) -> tuple[str | None, str | None]:
     return chat, None
 
 
+try:
+    import bridge_log
+except ImportError:  # pragma: no cover - optional if deployed standalone
+    bridge_log = None
+
+
+def _log_bridge_event(
+    tag: str,
+    chat: str,
+    context: str,
+    suffix: str,
+    message: str,
+    rc: int,
+    output: str,
+) -> None:
+    if bridge_log is None:
+        return
+    try:
+        effective_tag = f"{tag}:{chat}" if chat else tag
+        subject = f"[{effective_tag}] {suffix}" if suffix else f"[{effective_tag}]"
+        bridge_log.append_message(
+            {
+                "direction": "to_gemini",
+                "source": "agent_mcp",
+                "sender": "Agent (MCP)",
+                "tag": tag,
+                "chat": chat,
+                "project": context,
+                "subject": subject,
+                "message": message,
+                "delivery": "email",
+                "ok": rc == 0,
+                "status_detail": output[:500],
+            }
+        )
+    except Exception:
+        pass
+
+
 def _dispatch_notification(
     tag: str,
     primary_text: object,
@@ -150,6 +189,15 @@ def _dispatch_notification(
     suffix = _make_suffix(context, primary_text, default_suffix)
     body = f"{context_label}: {context}\n\n{primary_text}" if context else primary_text
     rc, output = _run_gmail_push(tag, suffix, body, chat=chat or "")
+    _log_bridge_event(
+        tag=tag,
+        chat=chat or "",
+        context=context,
+        suffix=suffix,
+        message=primary_text.strip(),
+        rc=rc,
+        output=output,
+    )
     return {
         "content": [{"type": "text", "text": output}],
         "isError": rc != 0,

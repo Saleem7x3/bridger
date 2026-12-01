@@ -42,8 +42,8 @@ def parse_env_file(env_path: str) -> dict[str, str]:
     return values
 
 
-def load_credentials(env_path: str) -> tuple[str, str] | None:
-    """Return (gmail_address, app_password) or None if missing/incomplete."""
+def load_credentials(env_path: str) -> tuple[str, str, str] | None:
+    """Return (gmail_address, app_password, to_address) or None if missing/incomplete."""
     if not os.path.exists(env_path):
         return None
     try:
@@ -56,9 +56,10 @@ def load_credentials(env_path: str) -> tuple[str, str] | None:
 
     address = parsed.get("GMAIL_ADDRESS", "").strip()
     password = parsed.get("GMAIL_APP_PASSWORD", "").strip()
+    to_address = parsed.get("GMAIL_TO_ADDRESS", "").strip() or address
     if not address or not password:
         return None
-    return address, password
+    return address, password, to_address
 
 
 def validate_tag(value: str) -> str:
@@ -115,11 +116,18 @@ def resolve_body(body: str | None, body_file: str | None) -> str:
     return ""
 
 
-def send_gmail(address: str, app_password: str, subject: str, body: str) -> None:
-    """Send an email to address via Gmail SMTP SSL."""
+def send_gmail(
+    address: str,
+    app_password: str,
+    subject: str,
+    body: str,
+    to_address: str | None = None,
+) -> None:
+    """Send an email to to_address (defaulting to address) via Gmail SMTP SSL."""
+    recipient = (to_address or "").strip() or address
     msg = EmailMessage()
     msg["From"] = address
-    msg["To"] = address
+    msg["To"] = recipient
     msg["Subject"] = subject
     msg.set_content(body or "")
 
@@ -180,22 +188,23 @@ def main(argv: list[str] | None = None) -> int:
             print(f"[gmail_push] DRY RUN (unconfigured): Subject={subject!r}, BodyBytes={len(body.encode('utf-8'))}")
         return 1 if args.strict else 0
 
-    address, app_password = creds
+    address, app_password, to_address = creds
     if args.dry_run:
         print(f"[gmail_push] DRY RUN")
-        print(f"To: {address}")
+        print(f"From: {address}")
+        print(f"To: {to_address}")
         print(f"Subject: {subject}")
         print("Body:")
         print(body)
         return 0
 
     try:
-        send_gmail(address, app_password, subject, body)
+        send_gmail(address, app_password, subject, body, to_address=to_address)
     except (smtplib.SMTPException, OSError) as exc:
         print(f"[gmail_push] Failed to send email: {exc}", file=sys.stderr)
         return 1
 
-    print(f"[gmail_push] Sent {subject!r} to {address}")
+    print(f"[gmail_push] Sent {subject!r} to {to_address}")
     return 0
 
 

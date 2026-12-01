@@ -1,8 +1,8 @@
 {
-  "description": "Asynchronous Google Drive & MCP bridge connecting cloud Gemini with local AntiGem agents across bash, direct MCP, and Jarvis UI modes.",
+  "description": "Turn any Drive-connected cloud chatbot (Gemini, Claude, ChatGPT) into a local Hermes/OpenClaw-style agent—connects cloud AI to agentic CLIs (Antigravity, Claude Code, Codex, OpenCode, AntiGem) with toggleable Drive/Email replies and no VPS or webhooks.",
   "icon": "icon.svg",
   "id": "bridger",
   "manifest_version": 3,
   "name": "Bridger",
-  "version": "1.0.0"
+  "version": "1.1.0"
 }
