@@ -23,7 +23,10 @@ chmod 600 ~/.antigem_bridge/.env
 ```
 
 ### 3. Configure Google Drive (`gdrive:` Remote)
-If `rclone listremotes` does not include `gdrive:`, run `rclone config` to connect Google Drive as `gdrive` using the **exact same Google account** connected to the user's cloud AI. Then ensure the Drive folders exist:
+If `rclone listremotes` does not include `gdrive:`, run `rclone config` to connect Google Drive as `gdrive` using the **exact same Google account** connected to the user's cloud AI.
+- **Browser MCP Automation Tip:** If a **Browser MCP** (e.g., AntiGem's built-in Browser MCP, Playwright MCP, or Chrome DevTools MCP) is available, use it to open the `rclone` OAuth URL and click through the Google sign-in / **Allow** consent screen automatically, pausing only if Google requires the user's password or 2FA. Without a Browser MCP, give the OAuth URL to the user to approve in their browser.
+
+Then ensure the Drive folders exist:
 
 ```bash
 rclone mkdir gdrive:AntiGem_Bridge/inbox
@@ -35,7 +38,8 @@ rclone mkdir gdrive:AntiGem_Bridge/bridger-setup
 
 ### 4. Configure `~/.antigem_bridge/.env`
 Update `~/.antigem_bridge/.env` (`chmod 600`) with the user's chosen `AGENT_BIN`, `REPLY_MODE`, and `ALERT_ON_ERROR=1` (keeps automatic `[AntiGem-Alert]` emails enabled whenever Gmail credentials exist):
-- Only if the user chose `email`, `both`, or wants automatic error-alert emails, walk them through generating a 16-character Google App Password (see `bridger/skills/bridger/setup-gmail.md`) and save `GMAIL_ADDRESS`, `GMAIL_APP_PASSWORD`, and optional `GMAIL_TO_ADDRESS`.
+- Only if the user chose `email`, `both`, or wants automatic error-alert emails, configure `GMAIL_ADDRESS`, `GMAIL_APP_PASSWORD`, and optional `GMAIL_TO_ADDRESS` (see `bridger/skills/bridger/setup-gmail.md`):
+  - **Browser MCP Automation Tip:** If a **Browser MCP** is available, navigate directly to `https://myaccount.google.com/apppasswords` (pausing only for Google password/2FA), create a `Bridger` App Password, and write it directly to `~/.antigem_bridge/.env` (`chmod 600`). Otherwise, walk the user through generating the 16-character App Password manually.
 
 ### 5. Append Global Error & Completion Reporting Rule
 Append the following block (if not already present) to `~/.gemini/config/GEMINI.md` (when using `agy`) and/or `~/.claude/CLAUDE.md` (when using `claude`):

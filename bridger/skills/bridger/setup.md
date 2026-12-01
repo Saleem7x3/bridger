@@ -10,6 +10,8 @@ rclone config
 
 Sign in with the **same Google account** connected to your cloud AI (Gemini, Claude, or ChatGPT).
 
+> **Browser MCP tip:** The `rclone config` OAuth sign-in (and optional Gmail App Password creation in `setup-gmail.md`) are the only browser steps. If your local agent has a **Browser MCP** (such as AntiGem's built-in Browser MCP, Playwright MCP, or Chrome DevTools MCP), pasting the repo lets it automate both browser flows, pausing only for password/2FA.
+
 Create the Drive folder structure:
 
 ```bash

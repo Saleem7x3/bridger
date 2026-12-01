@@ -6,7 +6,9 @@ AntiGem Bridge runs in **Timer Mode (`# NOTIFY: none`) by default**. You can ena
 
 1. Open your Google Account **Security** settings (`https://myaccount.google.com/security`).
 2. Ensure **2-Step Verification** is enabled.
-3. Open **App passwords** (`https://myaccount.google.com/apppasswords`), create a new app password (for example, `AntiGem Bridge`), and copy the 16-character password.
+3. Open **App passwords** (`https://myaccount.google.com/apppasswords`), create a new app password (for example, `Bridger`), and copy the 16-character password.
+
+> **Browser MCP tip:** If your local agent has a **Browser MCP** enabled (such as AntiGem's built-in Browser MCP, Playwright MCP, or Chrome DevTools MCP), it can open `https://myaccount.google.com/apppasswords`, create the `Bridger` App Password, and save it straight to `~/.antigem_bridge/.env` (`chmod 600`)—pausing only if Google asks for your password or 2FA.
 
 ## 2. Configure `~/.antigem_bridge/.env`
 

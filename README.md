@@ -70,7 +70,8 @@ You can toggle reply mode or switch CLIs anytime simply by telling AntiGem (e.g.
 
 During setup, AntiGem will ask you to connect **Google Drive** so Bridger can create and watch your `AntiGem_Bridge` folder (`inbox/`, `running/`, `outbox/`, `chats/`, and `bridger-setup/`).
 
-* **What to expect:** A Google sign-in link will open in your browser. Sign in and tap **Allow** to connect your Drive.
+* **What to expect:** A Google sign-in link will open in your browser (`rclone config` OAuth). Sign in and tap **Allow** to connect your Drive—this browser sign-in (plus Step 4 below if you enable Gmail) is the only manual browser step; creating folders and mirroring files are handled automatically.
+* **Tip — Automate browser steps with a Browser MCP:** If your local CLI has a **Browser MCP** enabled (such as AntiGem's built-in Browser MCP, Playwright MCP, or Chrome DevTools MCP), pasting this repo lets the agent open the `rclone` OAuth URL and walk through the browser clicks automatically, pausing only if Google asks for your password or 2FA.
 * **Important — Use the same Google account:** Make sure you sign in with the **exact same Google account** connected to your cloud AI (Gemini, Claude, or ChatGPT).
   * *Why this matters:* If you connect a different Google account and share the `AntiGem_Bridge` folder between two accounts, Google Drive's ownership rules can prevent Bridger from clearing finished tasks out of `inbox/` (causing tasks to run more than once) and can cause notification emails to route to the wrong inbox.
 
@@ -88,6 +89,8 @@ If you want Bridger to **email** you (or wake up email-triggered cloud Gemini se
 4. Create a new App Password, name it **Bridger**, and copy the 16-character code.
 5. Give AntiGem your **Gmail address**, that **16-character App Password**, and (optionally) a different **recipient email address** if you want notifications delivered to another inbox.
 
+> **Tip — Automate this step with a Browser MCP too:** If you select `email` or `both` (or want automatic error alerts) and your local agent has a **Browser MCP**, it can open `https://myaccount.google.com/apppasswords`, generate the **Bridger** App Password, and save it straight into `~/.antigem_bridge/.env` (`chmod 600`)—only pausing if Google prompts for your password or 2FA.
+>
 > **Security note:** Your Gmail App Password is stored locally in a private `.env` file on your phone. Never share that file or upload it to GitHub.
 
 ---
