@@ -1,4 +1,4 @@
-# Bridger — Use Gemini Neon model in Agentic CLIs like Antigravity🔥
+# Bridger — Use Gemini Neon model in Agentic CLIs like Claude Code & Antigravity🔥
 
 Turn Any Cloud Chatbot into a Local Autonomous Agent (Like Hermes / OpenClaw)
 
