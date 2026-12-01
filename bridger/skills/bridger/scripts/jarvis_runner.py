@@ -787,8 +787,8 @@ def _maybe_delete_ui_chat(client, chat_id: str, keep_ui_chat: bool = False) -> N
 
 def cleanup_bridge_chats(config_path: str) -> tuple[int, int]:
     """Delete existing Gemini Bridge chats from AntiGem main Chat UI (never touches user chats)."""
-    server_url, headers = load_mcp_config(config_path)
-    client = McpHttpClient(server_url, headers)
+    server_url, headers = load_jarvis_config(config_path)
+    client = JarvisMcpClient(server_url, headers)
     client.initialize()
     res = client.call_tool("jarvis_list_chats", {"limit": 100})
     chats = res.get("chats", res) if isinstance(res, dict) else (res if isinstance(res, list) else [])
