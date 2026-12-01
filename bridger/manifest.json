@@ -1,0 +1,8 @@
+{
+  "description": "Asynchronous Google Drive & MCP bridge connecting cloud Gemini with local AntiGem agents across bash, direct MCP, and Jarvis UI modes.",
+  "icon": "icon.svg",
+  "id": "bridger",
+  "manifest_version": 3,
+  "name": "Bridger",
+  "version": "1.0.0"
+}

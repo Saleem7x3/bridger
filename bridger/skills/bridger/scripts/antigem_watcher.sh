@@ -1,0 +1,628 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# AntiGem <-> Google Drive Bridge Watcher
+# Polls gdrive:AntiGem_Bridge/inbox for .md/.txt prompt files,
+# dispatches up to MAX_WORKERS parallel workers (via AntiGem Chat UI or CLI),
+# and uploads results to outbox/.
+
+REMOTE_NAME="${RCLONE_REMOTE:-gdrive}"
+BRIDGE_ROOT="${DRIVE_BRIDGE_DIR:-AntiGem_Bridge}"
+POLL_INTERVAL="${POLL_INTERVAL:-10}"
+LOCAL_DIR="${LOCAL_BRIDGE_DIR:-$HOME/.antigem_bridge}"
+WORKSPACE_DIR="${WORKSPACE_DIR:-$HOME}"
+
+# Supported agent commands (override with AGENT_BIN env var):
+#   claude  -> claude -p "<prompt>"
+#   codex   -> codex exec "<prompt>"
+#   agy     -> jarvis_runner.py (UI-only mode; zero headless CLI fallback)
+#   opencode-> opencode run "<prompt>"
+AGENT_BIN="${AGENT_BIN:-agy}"
+MAX_WORKERS="${MAX_WORKERS:-3}"
+SHOW_IN_UI="1"
+JARVIS_RUNNER="${JARVIS_RUNNER:-$LOCAL_DIR/jarvis_runner.py}"
+DIRECT_MCP_RUNNER="${DIRECT_MCP_RUNNER:-$LOCAL_DIR/direct_mcp_runner.py}"
+GMAIL_PUSH="${GMAIL_PUSH:-$LOCAL_DIR/gmail_push.py}"
+DEFAULT_BRIDGE_PROJECT="${DEFAULT_BRIDGE_PROJECT:-Gemini Bridge}"
+
+if ! [[ "$MAX_WORKERS" =~ ^[1-9][0-9]*$ ]]; then
+  MAX_WORKERS=3
+fi
+
+mkdir -p "$LOCAL_DIR/inbox" "$LOCAL_DIR/processing" "$LOCAL_DIR/done" "$LOCAL_DIR/outbox" "$LOCAL_DIR/batches"
+
+_trim_ws() {
+  local s="$1"
+  s="${s#"${s%%[![:space:]]*}"}"
+  s="${s%"${s##*[![:space:]]}"}"
+  printf '%s' "$s"
+}
+
+parse_task_file() {
+  local file_path="$1"
+  local prompt_out_file="$2"
+  local line=""
+  local trimmed=""
+  local line_num=0
+  local in_fence=0
+  local emitted_content=0
+  local saw_header=0
+
+  TASK_MODE="agent"
+  TASK_AGENT="$AGENT_BIN"
+  TASK_PROJECT=""
+  TASK_NOTIFY="none"
+  TASK_CHAT=""
+  TASK_HOP=""
+  TASK_BATCH_ID=""
+  TASK_BATCH_TOTAL=""
+  : > "$prompt_out_file"
+
+  while IFS= read -r line || [[ -n "$line" ]]; do
+    line_num=$((line_num + 1))
+    line="${line%$'\r'}"
+
+    if [[ "$emitted_content" -eq 0 && "$line_num" -le 15 && "$in_fence" -eq 0 ]]; then
+      if [[ "$line" =~ ^[[:space:]]*\`\`\` ]]; then
+        in_fence=1
+      elif [[ "$line" =~ ^#[[:space:]]*MODE:[[:space:]]*(bash|mcp|agent|BASH|MCP|AGENT)[[:space:]]*$ ]]; then
+        TASK_MODE="${BASH_REMATCH[1],,}"
+        saw_header=1
+        continue
+      elif [[ "$line" =~ ^#[[:space:]]*AGENT:[[:space:]]*(agy|claude|AGY|CLAUDE)[[:space:]]*$ ]]; then
+        TASK_AGENT="${BASH_REMATCH[1],,}"
+        saw_header=1
+        continue
+      elif [[ "$line" =~ ^#[[:space:]]*PROJECT:[[:space:]]*(.+)$ ]]; then
+        trimmed="$(_trim_ws "${BASH_REMATCH[1]}")"
+        if [[ -n "$trimmed" ]]; then
+          TASK_PROJECT="$trimmed"
+          saw_header=1
+          continue
+        fi
+      elif [[ "$line" =~ ^#[[:space:]]*NOTIFY:[[:space:]]*(none|email|NONE|EMAIL)[[:space:]]*$ ]]; then
+        TASK_NOTIFY="${BASH_REMATCH[1],,}"
+        saw_header=1
+        continue
+      elif [[ "$line" =~ ^#[[:space:]]*CHAT:[[:space:]]*([a-zA-Z0-9_-]+)[[:space:]]*$ ]]; then
+        TASK_CHAT="${BASH_REMATCH[1]}"
+        saw_header=1
+        continue
+      elif [[ "$line" =~ ^#[[:space:]]*HOP:[[:space:]]*([0-9]+)[[:space:]]*/[[:space:]]*([0-9]+)[[:space:]]*$ ]]; then
+        TASK_HOP="${BASH_REMATCH[1]}/${BASH_REMATCH[2]}"
+        saw_header=1
+        continue
+      elif [[ "$line" =~ ^#[[:space:]]*BATCH:[[:space:]]*([A-Za-z0-9._-]+)[[:space:]]+([1-9][0-9]*)[[:space:]]*$ ]]; then
+        TASK_BATCH_ID="${BASH_REMATCH[1]}"
+        TASK_BATCH_TOTAL="${BASH_REMATCH[2]}"
+        saw_header=1
+        continue
+      fi
+    fi
+
+    if [[ "$saw_header" -eq 1 && "$emitted_content" -eq 0 && "$line" =~ ^[[:space:]]*$ ]]; then
+      continue
+    fi
+
+    emitted_content=1
+    printf '%s\n' "$line" >> "$prompt_out_file"
+  done < "$file_path"
+}
+
+run_agent() {
+  local agent_name="$1"
+  local prompt_file="$2"
+  local task_title="$3"
+  local task_project="${4:-$DEFAULT_BRIDGE_PROJECT}"
+  local task_workdir="${5:-$WORKSPACE_DIR}"
+  local prompt_text=""
+  cd "$task_workdir"
+  case "$agent_name" in
+    claude)
+      prompt_text="$(cat "$prompt_file")"
+      claude -p "$prompt_text"
+      ;;
+    codex)
+      prompt_text="$(cat "$prompt_file")"
+      codex exec "$prompt_text"
+      ;;
+    opencode)
+      prompt_text="$(cat "$prompt_file")"
+      opencode run "$prompt_text"
+      ;;
+    agy)
+      if [[ ! -f "$JARVIS_RUNNER" ]]; then
+        echo "[AntiGem Bridge] ERROR: Jarvis UI runner not found at $JARVIS_RUNNER (UI-only mode; headless fallback disabled)" >&2
+        return 1
+      fi
+      local ui_rc=0
+      local tmp_out
+      local tmp_err
+      tmp_out="$(mktemp)"
+      tmp_err="$(mktemp)"
+      if python3 "$JARVIS_RUNNER" --agent agy --title "$task_title" --project "$task_project" --prompt-file "$prompt_file" >"$tmp_out" 2>"$tmp_err"; then
+        cat "$tmp_out"
+        rm -f "$tmp_out" "$tmp_err"
+        return 0
+      else
+        ui_rc=$?
+        if [[ -s "$tmp_out" ]]; then
+          cat "$tmp_out"
+        fi
+        echo "[AntiGem Bridge] Jarvis UI runner failed (exit_code=$ui_rc); UI-only mode enabled (no headless CLI fallback)." >&2
+        if [[ -s "$tmp_err" ]]; then
+          echo "[AntiGem Bridge] jarvis_runner.py stderr:" >&2
+          cat "$tmp_err" >&2
+        fi
+        rm -f "$tmp_out" "$tmp_err"
+        return "$ui_rc"
+      fi
+      ;;
+    *)
+      prompt_text="$(cat "$prompt_file")"
+      "$agent_name" "$prompt_text"
+      ;;
+  esac
+}
+
+resolve_project_workdir() {
+  local requested_project="$1"
+  python3 - "$JARVIS_RUNNER" "$requested_project" <<'PY'
+import importlib.util
+import sys
+
+spec = importlib.util.spec_from_file_location("jarvis_runner", sys.argv[1])
+if spec is None or spec.loader is None:
+    print(f"Cannot load jarvis_runner from {sys.argv[1]}", file=sys.stderr)
+    sys.exit(1)
+mod = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(mod)
+try:
+    name, path = mod.resolve_project_dir(sys.argv[2])
+except Exception as exc:
+    print(str(exc), file=sys.stderr)
+    sys.exit(1)
+print(name)
+print(path)
+PY
+}
+
+run_bash() {
+  local script_file="$1"
+  local task_workdir="${2:-$WORKSPACE_DIR}"
+  local unwrapped_tmp
+  unwrapped_tmp="$(mktemp)"
+
+  if ! python3 - "$script_file" "$unwrapped_tmp" <<'PY'
+import sys
+
+with open(sys.argv[1], "r", encoding="utf-8") as f:
+    raw = f.read()
+
+stripped = raw.strip()
+if stripped.startswith("```"):
+    lines = stripped.splitlines()
+    if len(lines) >= 2 and lines[0].lstrip().startswith("```") and lines[-1].strip() == "```":
+        stripped = "\n".join(lines[1:-1]).strip()
+
+if not stripped:
+    sys.exit(1)
+
+with open(sys.argv[2], "w", encoding="utf-8") as f:
+    f.write(stripped + "\n")
+PY
+  then
+    rm -f "$unwrapped_tmp"
+    echo "[AntiGem Bridge] ERROR: Empty bash task body" >&2
+    return 1
+  fi
+
+  local rc=0
+  (
+    cd "$task_workdir"
+    bash -euo pipefail "$unwrapped_tmp"
+  ) || rc=$?
+  rm -f "$unwrapped_tmp"
+  return "$rc"
+}
+
+run_mcp() {
+  local payload_file="$1"
+  local task_workdir="${2:-$WORKSPACE_DIR}"
+  if [[ ! -f "$DIRECT_MCP_RUNNER" ]]; then
+    echo "[AntiGem Bridge] ERROR: Direct MCP runner not found at $DIRECT_MCP_RUNNER" >&2
+    return 1
+  fi
+  (
+    cd "$task_workdir"
+    python3 "$DIRECT_MCP_RUNNER" --payload-file "$payload_file"
+  )
+}
+
+_has_agent_output() {
+  local text="$1"
+  local line=""
+  while IFS= read -r line; do
+    line="$(_trim_ws "$line")"
+    [[ -z "$line" ]] && continue
+    if [[ "$line" == "[AntiGem Bridge]"* || "$line" == "[jarvis_runner]"* ]]; then
+      continue
+    fi
+    return 0
+  done <<< "$text"
+  return 1
+}
+
+notify_task_email() {
+  local base_name="$1"
+  local outbox_file="$2"
+  local task_project="$3"
+  local task_agent="$4"
+  local exit_code="$5"
+  local task_hop="$6"
+  local batch_id="$7"
+  local batch_total="$8"
+  local output="$9"
+  local stamp="${10}"
+  local task_mode="${11:-agent}"
+  local task_chat="${12:-}"
+
+  if [[ ! -f "$GMAIL_PUSH" ]]; then
+    echo "[AntiGem Bridge] Warning: gmail_push.py not found at $GMAIL_PUSH; skipping email notification" >&2
+    return 0
+  fi
+
+  local summary_tmp
+  summary_tmp="$(mktemp)"
+
+  if [[ -z "$batch_id" ]]; then
+    local tag="AntiGem-Done"
+    if [[ "$task_mode" == "agent" ]]; then
+      if [[ "$exit_code" -ne 0 ]] && ! _has_agent_output "$output"; then
+        tag="AntiGem-Alert"
+      fi
+    elif [[ "$exit_code" -ne 0 ]]; then
+      tag="AntiGem-Alert"
+    fi
+
+    local preview
+    preview="$(printf '%s\n' "$output" | head -n 25)"
+    {
+      echo "Task: $base_name"
+      echo "Outbox: $REMOTE_NAME:$BRIDGE_ROOT/outbox/$outbox_file"
+      echo "Mode: $task_mode"
+      echo "Workspace: $task_project"
+      echo "Agent: $task_agent"
+      echo "Exit Code: $exit_code"
+      echo "Chat: ${task_chat:-n/a}"
+      echo "Hop: ${task_hop:-n/a}"
+      echo ""
+      echo "Output Preview (first 25 lines):"
+      echo "$preview"
+    } > "$summary_tmp"
+
+    local gmail_args=(
+      --tag "$tag"
+      --subject-suffix "$base_name (exit $exit_code)"
+      --body-file "$summary_tmp"
+    )
+    if [[ -n "$task_chat" ]]; then
+      gmail_args+=(--chat "$task_chat")
+    fi
+    python3 "$GMAIL_PUSH" "${gmail_args[@]}" || true
+    rm -f "$summary_tmp"
+    return 0
+  fi
+
+  local batch_dir="$LOCAL_DIR/batches/$batch_id"
+  local items_dir="$batch_dir/items"
+  local lock_file="$batch_dir/.lock"
+  local notified_marker="$batch_dir/notified"
+  mkdir -p "$items_dir"
+
+  local batch_decision="HOLD:0"
+  exec 200>"$lock_file"
+  flock -x 200
+  batch_decision="$(python3 - "$items_dir" "$notified_marker" "$summary_tmp" "$batch_id" "$batch_total" "$base_name" "$outbox_file" "$exit_code" "$task_project" "$task_hop" "$stamp" "$REMOTE_NAME:$BRIDGE_ROOT/outbox" "$task_mode" "$task_chat" <<'PY'
+import glob
+import json
+import os
+import sys
+
+(
+    items_dir,
+    notified_marker,
+    summary_path,
+    batch_id,
+    batch_total_raw,
+    task_name,
+    outbox_file,
+    exit_code_raw,
+    workspace,
+    hop,
+    stamp,
+    outbox_prefix,
+    task_mode,
+    chat,
+) = sys.argv[1:]
+
+batch_total = int(batch_total_raw)
+exit_code = int(exit_code_raw)
+
+item_path = os.path.join(items_dir, f"{task_name}.json")
+tmp_item = f"{item_path}.tmp.{os.getpid()}"
+record = {
+    "task": task_name,
+    "outbox_file": outbox_file,
+    "mode": task_mode,
+    "exit_code": exit_code,
+    "workspace": workspace,
+    "chat": chat,
+    "hop": hop,
+    "timestamp": stamp,
+}
+with open(tmp_item, "w", encoding="utf-8") as f:
+    json.dump(record, f, indent=2)
+    f.write("\n")
+os.replace(tmp_item, item_path)
+
+items = []
+for path in sorted(glob.glob(os.path.join(items_dir, "*.json"))):
+    with open(path, "r", encoding="utf-8") as f:
+        items.append(json.load(f))
+
+completed_count = len(items)
+chats = [item.get("chat", "") for item in items if item.get("chat")]
+batch_chat = chat or (chats[0] if chats else "")
+
+if not os.path.exists(notified_marker) and completed_count >= batch_total:
+    with open(notified_marker, "w", encoding="utf-8") as f:
+        f.write(
+            f"notified_at={stamp}\ncompleted={completed_count}\ntotal={batch_total}\nchat={batch_chat}\n"
+        )
+
+    lines = [
+        f"Batch ID: {batch_id}",
+        f"Completed: {completed_count}/{batch_total}",
+        f"Outbox Root: {outbox_prefix}",
+    ]
+    if batch_chat:
+        lines.append(f"Chat: {batch_chat}")
+    lines.extend(["", "Tasks:"])
+    for item in items:
+        hop_str = item.get("hop") or "n/a"
+        mode_str = item.get("mode") or "agent"
+        chat_str = item.get("chat") or "n/a"
+        lines.append(
+            f"- {item.get('outbox_file')} | mode={mode_str} | exit_code={item.get('exit_code')} | "
+            f"task={item.get('task')} | workspace={item.get('workspace')} | chat={chat_str} | hop={hop_str}"
+        )
+    with open(summary_path, "w", encoding="utf-8") as f:
+        f.write("\n".join(lines) + "\n")
+    print(f"SEND:{completed_count}:{batch_chat}")
+else:
+    print(f"HOLD:{completed_count}")
+PY
+)"
+  flock -u 200
+  exec 200>&-
+
+  if [[ "$batch_decision" == SEND:* ]]; then
+    local send_payload="${batch_decision#SEND:}"
+    local completed_count="${send_payload%%:*}"
+    local resolved_batch_chat="${send_payload#*:}"
+    local batch_gmail_args=(
+      --tag "AntiGem-Done"
+      --subject-suffix "Batch $batch_id ($completed_count/$batch_total)"
+      --body-file "$summary_tmp"
+    )
+    if [[ -n "$resolved_batch_chat" ]]; then
+      batch_gmail_args+=(--chat "$resolved_batch_chat")
+    fi
+    python3 "$GMAIL_PUSH" "${batch_gmail_args[@]}" || true
+  fi
+  rm -f "$summary_tmp"
+}
+
+process_task() {
+  local slot_dir="$1"
+  local slot_file="$2"
+  local base_name="$3"
+  local stamp
+  local out_file
+  local outbox_basename
+  local prompt_tmp
+  local task_mode
+  local task_agent
+  local display_agent
+  local task_project="$DEFAULT_BRIDGE_PROJECT"
+  local task_workdir="$WORKSPACE_DIR"
+  local task_notify
+  local task_chat
+  local task_hop
+  local task_batch_id
+  local task_batch_total
+  local ensure_out=""
+  local prep_rc=0
+  local output=""
+  local exit_code=0
+
+  stamp="$(date -u +"%Y-%m-%dT%H:%M:%SZ")"
+  out_file="$LOCAL_DIR/outbox/${base_name%.*}_result.md"
+  outbox_basename="$(basename "$out_file")"
+  prompt_tmp="$(mktemp)"
+  parse_task_file "$slot_file" "$prompt_tmp"
+  task_mode="$TASK_MODE"
+  task_agent="$TASK_AGENT"
+  task_notify="$TASK_NOTIFY"
+  task_chat="$TASK_CHAT"
+  task_hop="$TASK_HOP"
+  task_batch_id="$TASK_BATCH_ID"
+  task_batch_total="$TASK_BATCH_TOTAL"
+  if [[ "$task_mode" == "agent" ]]; then
+    display_agent="$task_agent"
+  else
+    display_agent="none"
+  fi
+
+  echo "[$stamp] Picked up task: $base_name (mode: $task_mode, agent: $display_agent, project: ${TASK_PROJECT:-$DEFAULT_BRIDGE_PROJECT}, notify: $task_notify, chat: ${task_chat:-none}, hop: ${task_hop:-none}, batch: ${task_batch_id:-none}, slot: $(basename "$slot_dir"))"
+
+  # Mark as running on Drive
+  rclone copyto "$slot_file" "$REMOTE_NAME:$BRIDGE_ROOT/running/$base_name" --quiet || true
+
+  set +e
+  case "$task_mode" in
+    bash)
+      if [[ -n "$TASK_PROJECT" ]]; then
+        ensure_out="$(resolve_project_workdir "$TASK_PROJECT" 2>&1)"
+        prep_rc=$?
+        if [[ "$prep_rc" -eq 0 ]]; then
+          task_project="${ensure_out%%$'\n'*}"
+          task_workdir="${ensure_out#*$'\n'}"
+        else
+          output="[AntiGem Bridge] ERROR: Could not resolve project '$TASK_PROJECT': $ensure_out"
+          exit_code=1
+        fi
+      fi
+      if [[ "$exit_code" -eq 0 ]]; then
+        python3 "$HOME/.antigem_bridge/ui_activity_logger.py" start --task "$base_name" --mode "bash" >/dev/null 2>&1 || true
+        output="$(run_bash "$prompt_tmp" "$task_workdir" 2>&1)"
+        exit_code=$?
+        ui_out_tmp="$(mktemp)"
+        printf "%s" "$output" > "$ui_out_tmp"
+        python3 "$HOME/.antigem_bridge/ui_activity_logger.py" finish --task "$base_name" --mode "bash" --exit-code "$exit_code" --input-file "$prompt_tmp" --output-file "$ui_out_tmp" >/dev/null 2>&1 || true
+        rm -f "$ui_out_tmp"
+      fi
+      ;;
+    mcp)
+      if [[ -n "$TASK_PROJECT" ]]; then
+        ensure_out="$(resolve_project_workdir "$TASK_PROJECT" 2>&1)"
+        prep_rc=$?
+        if [[ "$prep_rc" -eq 0 ]]; then
+          task_project="${ensure_out%%$'\n'*}"
+          task_workdir="${ensure_out#*$'\n'}"
+        else
+          task_project="$TASK_PROJECT"
+        fi
+      fi
+      python3 "$HOME/.antigem_bridge/ui_activity_logger.py" start --task "$base_name" --mode "mcp" >/dev/null 2>&1 || true
+      output="$(run_mcp "$prompt_tmp" "$task_workdir" 2>&1)"
+      exit_code=$?
+      ui_out_tmp="$(mktemp)"
+      printf "%s" "$output" > "$ui_out_tmp"
+      python3 "$HOME/.antigem_bridge/ui_activity_logger.py" finish --task "$base_name" --mode "mcp" --exit-code "$exit_code" --input-file "$prompt_tmp" --output-file "$ui_out_tmp" >/dev/null 2>&1 || true
+      rm -f "$ui_out_tmp"
+      ;;
+    agent|*)
+      if [[ -n "$TASK_PROJECT" ]]; then
+        task_project="Gemini Bridge - $TASK_PROJECT"
+        ensure_out="$(python3 "$JARVIS_RUNNER" --ensure-project "$TASK_PROJECT" 2>&1)"
+        prep_rc=$?
+        if [[ "$prep_rc" -eq 0 ]]; then
+          task_project="${ensure_out%%$'\n'*}"
+          task_workdir="${ensure_out#*$'\n'}"
+        else
+          echo "[$stamp] Warning: --ensure-project failed ($ensure_out); continuing with $task_project for IDE fallback" >&2
+        fi
+      fi
+      output="$(run_agent "$task_agent" "$prompt_tmp" "$base_name" "$task_project" "$task_workdir" 2>&1)"
+      exit_code=$?
+      ;;
+  esac
+  set -e
+  rm -f "$prompt_tmp"
+
+  {
+    echo "# Result: $base_name"
+    echo "- **Timestamp (UTC):** $stamp"
+    echo "- **Mode:** \`$task_mode\`"
+    echo "- **Agent:** \`$display_agent\`"
+    echo "- **Workspace:** \`$task_project\`"
+    echo "- **Workdir:** \`$task_workdir\`"
+    echo "- **Exit Code:** $exit_code"
+    if [[ -n "$task_chat" ]]; then
+      echo "- **Chat:** \`$task_chat\`"
+    fi
+    if [[ -n "$task_hop" ]]; then
+      echo "- **Hop:** \`$task_hop\`"
+    fi
+    if [[ -n "$task_batch_id" ]]; then
+      echo "- **Batch:** \`$task_batch_id\` (\`$task_batch_total\`)"
+    fi
+    echo ""
+    echo "## Output"
+    echo '```'
+    echo "$output"
+    echo '```'
+  } > "$out_file"
+
+  # Always upload full result to Drive outbox/ first (Drive stays the payload layer)
+  rclone copyto "$out_file" "$REMOTE_NAME:$BRIDGE_ROOT/outbox/$outbox_basename" --quiet || true
+  rclone deletefile "$REMOTE_NAME:$BRIDGE_ROOT/running/$base_name" --quiet || true
+  mv "$slot_file" "$LOCAL_DIR/done/$base_name"
+  rmdir "$slot_dir" 2>/dev/null || true
+
+  if [[ "$task_notify" == "email" || "$exit_code" -ne 0 ]]; then
+    notify_task_email \
+      "$base_name" \
+      "$outbox_basename" \
+      "$task_project" \
+      "$display_agent" \
+      "$exit_code" \
+      "$task_hop" \
+      "$task_batch_id" \
+      "$task_batch_total" \
+      "$output" \
+      "$stamp" \
+      "$task_mode" \
+      "$task_chat"
+  fi
+
+  echo "[$stamp] Completed $base_name (mode: $task_mode, agent: $display_agent, exit $exit_code) -> outbox/$outbox_basename"
+}
+
+worker_pids=()
+
+prune_workers() {
+  local active=()
+  local pid
+  for pid in "${worker_pids[@]+"${worker_pids[@]}"}"; do
+    if kill -0 "$pid" 2>/dev/null; then
+      active+=("$pid")
+    else
+      wait "$pid" 2>/dev/null || true
+    fi
+  done
+  worker_pids=("${active[@]+"${active[@]}"}")
+}
+
+if [[ "${ANTIGEM_WATCHER_SOURCE_ONLY:-0}" != "1" ]]; then
+  echo "[AntiGem Bridge] Watching $REMOTE_NAME:$BRIDGE_ROOT/inbox every ${POLL_INTERVAL}s (agent: $AGENT_BIN, max_workers: $MAX_WORKERS, show_in_ui: $SHOW_IN_UI, workspace: $WORKSPACE_DIR)"
+
+  while true; do
+    # Move new prompt files from Drive inbox/ to local inbox/
+    rclone move "$REMOTE_NAME:$BRIDGE_ROOT/inbox" "$LOCAL_DIR/inbox" \
+      --include "*.md" --include "*.txt" --quiet || true
+
+    shopt -s nullglob
+    for task_file in "$LOCAL_DIR/inbox"/*.md "$LOCAL_DIR/inbox"/*.txt; do
+      prune_workers
+      while [[ "${#worker_pids[@]}" -ge "$MAX_WORKERS" ]]; do
+        sleep 1
+        prune_workers
+      done
+
+      base_name="$(basename "$task_file")"
+      slot_dir="$(mktemp -d "$LOCAL_DIR/processing/slot_XXXXXX")"
+      slot_file="$slot_dir/$base_name"
+      mv "$task_file" "$slot_file"
+
+      process_task "$slot_dir" "$slot_file" "$base_name" &
+      worker_pids+=("$!")
+    done
+    shopt -u nullglob
+
+    prune_workers
+    sleep "$POLL_INTERVAL"
+  done
+fi

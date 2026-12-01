@@ -1,0 +1,15 @@
+.env
+*.env
+!.env.example
+csrf_token.txt
+__pycache__/
+*.pyc
+inbox/
+outbox/
+done/
+processing/
+batches/
+checkpoints/
+memory/
+*.log
+*.bak

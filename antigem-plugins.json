@@ -1,0 +1,13 @@
+{
+  "name": "Bridger",
+  "plugins": [
+    {
+      "path": "bridger",
+      "id": "bridger",
+      "name": "Bridger",
+      "version": "1.0.0",
+      "description": "Asynchronous Google Drive & MCP bridge connecting cloud Gemini with local AntiGem agents across bash, direct MCP, and Jarvis UI modes.",
+      "icon": "icon.svg"
+    }
+  ]
+}
