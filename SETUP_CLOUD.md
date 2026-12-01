@@ -25,7 +25,7 @@ Save these 5 skills in your platform's skill/instructions store (preserving all 
 2. `spawn-subagents` (`cloud-skills/spawn-subagents/SKILL.md`) — 2–4 parallel subtasks defaulting to zero-token `# MODE: bash` / `# MODE: mcp`.
 3. `spawn-mini-swarm` (`cloud-skills/spawn-mini-swarm/SKILL.md`) — 4+ complex subtasks via two-tier swarm delegation.
 4. `android-dev` (`cloud-skills/android-dev/SKILL.md` + `cloud-skills/android-dev/references/*.md`) — Cloud VM vs. on-phone `adev` Android build routing and troubleshooting.
-5. `harness-mode` (`cloud-skills/harness-mode/SKILL.md`) — Dual-layer engineering harness contract (Repo Maps, `.bridger/state.json`, Cloud-First Git Bundle loops, checkpoints, worktrees, `# VERIFY:` gates, and doom-loop recovery).
+5. `use-harness` (`cloud-skills/use-harness/SKILL.md`) — Dual-layer engineering harness contract (Repo Maps, `.bridger/state.json`, Cloud-First Git Bundle loops, checkpoints, worktrees, `# VERIFY:` gates, and doom-loop recovery).
 
 *(If your cloud AI platform does not support saving multi-file skills, store the skill instructions in your Custom Instructions / Project Knowledge / Memory instead.)*
 

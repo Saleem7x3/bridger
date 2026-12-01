@@ -1,8 +1,8 @@
 ---
-name: harness-mode
-description: Operate inside a disciplined dual-layer engineering harness across the cloud sandbox (Compute Plane) and local Bridger device (Control Plane) using token-budgeted Repo Maps, structured .bridger/state.json checklists, Cloud-First Git Bundle workflows, hidden git checkpoints, git worktree isolation, deterministic # VERIFY: gates, and 3-strike doom-loop protection. Use whenever executing non-trivial coding, debugging, refactoring, or multi-step software engineering tasks.
+name: use-harness
+description: Operate inside a disciplined dual-layer engineering harness across the cloud sandbox (Compute Plane) and local Bridger device (Control Plane) using token-budgeted Repo Maps, structured .bridger/state.json checklists, Cloud-First Git Bundle workflows, hidden git checkpoints, git worktree isolation, deterministic # VERIFY: gates, and 3-strike doom-loop protection. Always use by default on every coding, debugging, refactoring, Bridger, repo, or multi-step engineering task.
 ---
-# harness-mode
+# use-harness
 
 Turn a cloud chatbot session into an IDE-grade agentic harness (modeled on Claude Code, Codex CLI, OpenCode, Gemini CLI/Antigravity, Aider, Cline, and Manus) by enforcing file-backed orientation, Cloud-First iteration, deterministic verification gates, and strict session isolation.
 
