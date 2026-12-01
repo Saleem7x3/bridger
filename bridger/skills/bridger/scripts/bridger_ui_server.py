@@ -520,8 +520,10 @@ class BridgerBackend:
         gmail_pass = (env.get("GMAIL_APP_PASSWORD") or "").strip()
         gmail_to = (env.get("GMAIL_TO_ADDRESS") or gmail_addr).strip()
         gmail_ok = bool(gmail_addr and gmail_pass)
+        alert_on_error = (env.get("ALERT_ON_ERROR") or os.environ.get("ALERT_ON_ERROR") or "1").strip() == "1"
         return {
             "reply_mode": reply_mode,
+            "alert_on_error": alert_on_error,
             "agent_bin": agent_bin,
             "poll_interval": int(env.get("POLL_INTERVAL") or os.environ.get("POLL_INTERVAL") or 10),
             "max_workers": int(env.get("MAX_WORKERS") or os.environ.get("MAX_WORKERS") or 3),
@@ -833,12 +835,14 @@ class BridgerBackend:
         if limit > 0 and len(records) > limit:
             records = records[-limit:]
 
+        synced_chats = self.get_chats().get("chats", [])
         slugs = sorted(
             {
                 str(x).strip()
                 for x in (
                     [t.get("chat") for t in tasks]
                     + [r.get("chat") for r in bridge_log.read_messages(self.bridge_dir, limit=500)]
+                    + [c.get("slug") for c in synced_chats]
                 )
                 if x and str(x).strip()
             }
@@ -848,6 +852,7 @@ class BridgerBackend:
             "ok": True,
             "messages": records,
             "chat_slugs": slugs,
+            "chats": synced_chats,
             "projects": projects,
             "defaults": self.resolved_defaults(),
         }
@@ -887,6 +892,53 @@ class BridgerBackend:
                 "status_detail": f"Saved to {filename}",
             }
         )
+
+    def get_chats(self) -> dict:
+        """Read synced cloud chat registry entries from ~/.antigem_bridge/chats/*.json."""
+        chats_dir = self.bridge_dir / "chats"
+        by_slug: dict[str, dict] = {}
+        if chats_dir.is_dir():
+            for p in sorted(chats_dir.glob("*.json")):
+                if not p.is_file():
+                    continue
+                try:
+                    raw_obj = json.loads(p.read_text(encoding="utf-8", errors="replace"))
+                except (OSError, json.JSONDecodeError, ValueError):
+                    continue
+                if not isinstance(raw_obj, dict):
+                    continue
+                slug = str(raw_obj.get("slug") or p.stem).strip()
+                if not slug or not CHAT_SLUG_RE.fullmatch(slug):
+                    continue
+                title = str(raw_obj.get("title") or slug).strip() or slug
+                try:
+                    fallback_ts = _utc_iso(p.stat().st_mtime)
+                except OSError:
+                    fallback_ts = _utc_iso()
+                updated_at = str(raw_obj.get("updated_at") or fallback_ts).strip() or fallback_ts
+                notify_mode = str(raw_obj.get("notify_mode") or "drive").strip().lower()
+                if notify_mode not in ("drive", "email", "both", "none"):
+                    notify_mode = "drive"
+                entry = {
+                    "slug": slug,
+                    "title": title,
+                    "updated_at": updated_at,
+                    "notify_mode": notify_mode,
+                }
+                prev = by_slug.get(slug)
+                if prev is None or str(entry["updated_at"]) >= str(prev["updated_at"]):
+                    by_slug[slug] = entry
+
+        chats_list = sorted(
+            by_slug.values(),
+            key=lambda c: (str(c.get("updated_at") or ""), str(c.get("slug") or "")),
+            reverse=True,
+        )
+        return {
+            "ok": True,
+            "chats": chats_list,
+            "count": len(chats_list),
+        }
 
     def _discover_projects(self, tasks: list[dict]) -> list[str]:
         names: set[str] = set()
@@ -1606,12 +1658,159 @@ class BridgerBackend:
         return 200, {"ok": True, "already_running": False, "message": "Started 'antigem-bridge' tmux session."}
 
 
+SEND_TO_GEMINI_HTML = """<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Bridger — Send to Gemini</title>
+  <style>
+    :root { color-scheme: dark; --bg: #0f1117; --card: #171a23; --border: #272c3a; --text: #e8ecf4; --muted: #98a2b3; --accent: #4f8cff; }
+    * { box-sizing: border-box; }
+    body { margin: 0; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; background: var(--bg); color: var(--text); padding: 16px; }
+    .card { max-width: 640px; margin: 0 auto; background: var(--card); border: 1px solid var(--border); border-radius: 12px; padding: 18px; }
+    h1 { font-size: 18px; margin: 0 0 4px; }
+    .sub { color: var(--muted); font-size: 13px; margin: 0 0 16px; }
+    label { display: block; font-size: 12px; color: var(--muted); margin: 12px 0 6px; }
+    select, input, textarea, button { width: 100%; border-radius: 8px; border: 1px solid var(--border); background: #0f121a; color: var(--text); padding: 10px 12px; font-size: 14px; }
+    textarea { min-height: 110px; resize: vertical; }
+    .row { display: flex; gap: 8px; align-items: center; }
+    .row > :first-child { flex: 1; }
+    .btn-sm { width: auto; padding: 10px 12px; cursor: pointer; background: #1e2433; }
+    .btn-primary { margin-top: 14px; background: var(--accent); border-color: var(--accent); color: #fff; font-weight: 600; cursor: pointer; }
+    .btn-primary:disabled { opacity: 0.6; cursor: default; }
+    .status { margin-top: 12px; font-size: 13px; min-height: 20px; color: var(--muted); }
+    .status.ok { color: #5bd68a; }
+    .status.err { color: #ff6b6b; }
+  </style>
+</head>
+<body>
+  <div class="card">
+    <h1>Send to Gemini</h1>
+    <p class="sub">Route messages to Global <code>[To-Gemini]</code> or any synced cloud chat.</p>
+
+    <label for="target-chat">Target Chat</label>
+    <div class="row">
+      <select id="target-chat" name="chat">
+        <option value="">Global [To-Gemini]</option>
+      </select>
+      <button type="button" id="refresh-chats" class="btn-sm" title="Refresh synced chats">Refresh</button>
+    </div>
+
+    <label for="delivery">Delivery Mode</label>
+    <select id="delivery" name="delivery">
+      <option value="auto">Auto (use .env REPLY_MODE)</option>
+      <option value="both">Both (Drive + Gmail)</option>
+      <option value="email">Gmail only</option>
+      <option value="drive">Drive outbox only</option>
+    </select>
+
+    <label for="subject-suffix">Subject Suffix (optional)</label>
+    <input id="subject-suffix" type="text" placeholder="Short title or summary" />
+
+    <label for="message">Message</label>
+    <textarea id="message" placeholder="Write a message or update for your cloud chat..."></textarea>
+
+    <button type="button" id="send-btn" class="btn-primary">Send to Gemini</button>
+    <div id="status" class="status"></div>
+  </div>
+
+  <script>
+    const chatSelect = document.getElementById("target-chat");
+    const refreshBtn = document.getElementById("refresh-chats");
+    const deliverySelect = document.getElementById("delivery");
+    const suffixInput = document.getElementById("subject-suffix");
+    const msgInput = document.getElementById("message");
+    const sendBtn = document.getElementById("send-btn");
+    const statusEl = document.getElementById("status");
+
+    async function loadChats() {
+      const prev = chatSelect.value;
+      try {
+        const res = await fetch("/api/chats");
+        const data = await res.json();
+        chatSelect.innerHTML = "";
+        const globalOpt = document.createElement("option");
+        globalOpt.value = "";
+        globalOpt.textContent = "Global [To-Gemini]";
+        chatSelect.appendChild(globalOpt);
+        for (const c of (data.chats || [])) {
+          const opt = document.createElement("option");
+          opt.value = c.slug;
+          const modeTag = c.notify_mode ? ` (${c.notify_mode})` : "";
+          opt.textContent = c.title && c.title !== c.slug ? `${c.title} [${c.slug}]${modeTag}` : `${c.slug}${modeTag}`;
+          chatSelect.appendChild(opt);
+        }
+        if (prev && Array.from(chatSelect.options).some(o => o.value === prev)) {
+          chatSelect.value = prev;
+        }
+      } catch (err) {
+        statusEl.className = "status err";
+        statusEl.textContent = "Failed to load chats: " + err;
+      }
+    }
+
+    refreshBtn.addEventListener("click", loadChats);
+    sendBtn.addEventListener("click", async () => {
+      const message = msgInput.value.trim();
+      if (!message) {
+        statusEl.className = "status err";
+        statusEl.textContent = "Please enter a message.";
+        return;
+      }
+      sendBtn.disabled = true;
+      statusEl.className = "status";
+      statusEl.textContent = "Sending...";
+      try {
+        const res = await fetch("/api/send-to-gemini", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            chat: chatSelect.value,
+            delivery: deliverySelect.value,
+            subject_suffix: suffixInput.value.trim(),
+            message,
+          }),
+        });
+        const data = await res.json();
+        if (data.ok) {
+          statusEl.className = "status ok";
+          statusEl.textContent = "Sent (" + (data.delivery_used || "ok") + "): " + ((data.record && data.record.subject) || "Delivered");
+          msgInput.value = "";
+        } else {
+          statusEl.className = "status err";
+          statusEl.textContent = "Error: " + (data.error || "Delivery failed");
+        }
+      } catch (err) {
+        statusEl.className = "status err";
+        statusEl.textContent = "Request failed: " + err;
+      } finally {
+        sendBtn.disabled = false;
+      }
+    });
+
+    loadChats();
+  </script>
+</body>
+</html>
+"""
+
+
 def make_handler(backend: BridgerBackend) -> type[BaseHTTPRequestHandler]:
     class BridgerRequestHandler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
 
         def log_message(self, format: str, *args: object) -> None:  # noqa: A002
             sys.stderr.write(f"[bridger_ui_server] {self.address_string()} - {format % args}\n")
+
+        def _send_html(self, status: int, html: str) -> None:
+            raw = html.encode("utf-8")
+            self.send_response(status)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(raw)))
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            self.wfile.write(raw)
 
         def _send_json(self, status: int, body: dict) -> None:
             raw = json.dumps(body, ensure_ascii=False).encode("utf-8")
@@ -1656,6 +1855,14 @@ def make_handler(backend: BridgerBackend) -> type[BaseHTTPRequestHandler]:
             fresh = (qs.get("fresh", ["0"])[0] == "1")
 
             try:
+                if path in ("/", "/index.html"):
+                    self._send_html(200, SEND_TO_GEMINI_HTML)
+                    return
+
+                if path == "/api/chats":
+                    self._send_json(200, backend.get_chats())
+                    return
+
                 if path == "/api/health":
                     self._send_json(
                         200,

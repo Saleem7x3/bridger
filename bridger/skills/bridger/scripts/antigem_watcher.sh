@@ -32,8 +32,10 @@ _load_env_defaults() {
     case "$key" in
       REPLY_MODE)    if [[ -z "${REPLY_MODE:-}" ]]; then REPLY_MODE="${val,,}"; fi ;;
       AGENT_BIN)     if [[ -z "${AGENT_BIN:-}" ]]; then AGENT_BIN="${val,,}"; fi ;;
-      POLL_INTERVAL) if [[ -z "${POLL_INTERVAL:-}" ]]; then POLL_INTERVAL="$val"; fi ;;
-      MAX_WORKERS)   if [[ -z "${MAX_WORKERS:-}" ]]; then MAX_WORKERS="$val"; fi ;;
+      POLL_INTERVAL)    if [[ -z "${POLL_INTERVAL:-}" ]]; then POLL_INTERVAL="$val"; fi ;;
+      MAX_WORKERS)      if [[ -z "${MAX_WORKERS:-}" ]]; then MAX_WORKERS="$val"; fi ;;
+      ALERT_ON_ERROR)   if [[ -z "${ALERT_ON_ERROR:-}" ]]; then ALERT_ON_ERROR="$val"; fi ;;
+      CHATS_SYNC_EVERY) if [[ -z "${CHATS_SYNC_EVERY:-}" ]]; then CHATS_SYNC_EVERY="$val"; fi ;;
     esac
   done < "$env_path"
 }
@@ -60,6 +62,8 @@ esac
 #   opencode -> opencode run "<prompt>"
 AGENT_BIN="${AGENT_BIN:-agy}"
 MAX_WORKERS="${MAX_WORKERS:-3}"
+ALERT_ON_ERROR="${ALERT_ON_ERROR:-1}"
+CHATS_SYNC_EVERY="${CHATS_SYNC_EVERY:-6}"
 SHOW_IN_UI="1"
 JARVIS_RUNNER="${JARVIS_RUNNER:-$LOCAL_DIR/jarvis_runner.py}"
 DIRECT_MCP_RUNNER="${DIRECT_MCP_RUNNER:-$LOCAL_DIR/direct_mcp_runner.py}"
@@ -73,7 +77,11 @@ if ! [[ "$MAX_WORKERS" =~ ^[1-9][0-9]*$ ]]; then
   MAX_WORKERS=3
 fi
 
-mkdir -p "$LOCAL_DIR/inbox" "$LOCAL_DIR/processing" "$LOCAL_DIR/done" "$LOCAL_DIR/outbox" "$LOCAL_DIR/batches"
+if ! [[ "$CHATS_SYNC_EVERY" =~ ^[1-9][0-9]*$ ]]; then
+  CHATS_SYNC_EVERY=6
+fi
+
+mkdir -p "$LOCAL_DIR/inbox" "$LOCAL_DIR/processing" "$LOCAL_DIR/done" "$LOCAL_DIR/outbox" "$LOCAL_DIR/batches" "$LOCAL_DIR/chats"
 
 _trim_ws() {
   local s="$1"
@@ -325,6 +333,7 @@ notify_task_email() {
   local stamp="${10}"
   local task_mode="${11:-agent}"
   local task_chat="${12:-}"
+  local force_tag="${13:-}"
 
   if [[ ! -f "$GMAIL_PUSH" ]]; then
     echo "[AntiGem Bridge] Warning: gmail_push.py not found at $GMAIL_PUSH; skipping email notification" >&2
@@ -334,9 +343,13 @@ notify_task_email() {
   local summary_tmp
   summary_tmp="$(mktemp)"
 
-  if [[ -z "$batch_id" ]]; then
+  if [[ -z "$batch_id" || -n "$force_tag" ]]; then
     local tag="AntiGem-Done"
-    if [[ "$task_mode" == "agent" ]]; then
+    if [[ -n "$force_tag" ]]; then
+      tag="$force_tag"
+    elif [[ "$exit_code" -ne 0 && "$ALERT_ON_ERROR" == "1" ]]; then
+      tag="AntiGem-Alert"
+    elif [[ "$task_mode" == "agent" ]]; then
       if [[ "$exit_code" -ne 0 ]] && ! _has_agent_output "$output"; then
         tag="AntiGem-Alert"
       fi
@@ -364,6 +377,7 @@ notify_task_email() {
       --tag "$tag"
       --subject-suffix "$base_name (exit $exit_code)"
       --body-file "$summary_tmp"
+      --env-file "$ENV_FILE"
     )
     if [[ -n "$task_chat" ]]; then
       gmail_args+=(--chat "$task_chat")
@@ -419,7 +433,6 @@ record = {
     "chat": chat,
     "hop": hop,
     "timestamp": stamp,
-  return "$push_rc"
 }
 with open(tmp_item, "w", encoding="utf-8") as f:
     json.dump(record, f, indent=2)
@@ -475,6 +488,7 @@ PY
       --tag "AntiGem-Done"
       --subject-suffix "Batch $batch_id ($completed_count/$batch_total)"
       --body-file "$summary_tmp"
+      --env-file "$ENV_FILE"
     )
     if [[ -n "$resolved_batch_chat" ]]; then
       batch_gmail_args+=(--chat "$resolved_batch_chat")
@@ -624,6 +638,9 @@ process_task() {
   case "$task_reply" in
     drive)
       rclone copyto "$out_file" "$REMOTE_NAME:$BRIDGE_ROOT/outbox/$outbox_basename" --quiet || true
+      if [[ "$exit_code" -ne 0 && "$ALERT_ON_ERROR" == "1" ]]; then
+        notify_task_email           "$base_name"           "$outbox_basename"           "$task_project"           "$display_agent"           "$exit_code"           "$task_hop"           "$task_batch_id"           "$task_batch_total"           "$output"           "$stamp"           "$task_mode"           "$task_chat"           "AntiGem-Alert" || true
+      fi
       ;;
     email)
       if ! notify_task_email \
@@ -690,11 +707,24 @@ ensure_ui_server() {
   echo "[AntiGem Bridge] Started Bridger UI server on http://127.0.0.1:$BRIDGER_UI_PORT (pid $!)"
 }
 
+sync_chats_from_drive() {
+  mkdir -p "$LOCAL_DIR/chats"
+  rclone sync "$REMOTE_NAME:$BRIDGE_ROOT/chats" "$LOCAL_DIR/chats" \
+    --include "*.json" --quiet 2>/dev/null || true
+}
+
 if [[ "${ANTIGEM_WATCHER_SOURCE_ONLY:-0}" != "1" ]]; then
   ensure_ui_server
-  echo "[AntiGem Bridge] Watching $REMOTE_NAME:$BRIDGE_ROOT/inbox every ${POLL_INTERVAL}s (agent: $AGENT_BIN, reply_mode: $REPLY_MODE, max_workers: $MAX_WORKERS, show_in_ui: $SHOW_IN_UI, workspace: $WORKSPACE_DIR)"
+  sync_chats_from_drive
+  echo "[AntiGem Bridge] Watching $REMOTE_NAME:$BRIDGE_ROOT/inbox every ${POLL_INTERVAL}s (agent: $AGENT_BIN, reply_mode: $REPLY_MODE, alert_on_error: $ALERT_ON_ERROR, max_workers: $MAX_WORKERS, chats_sync_every: $CHATS_SYNC_EVERY, show_in_ui: $SHOW_IN_UI, workspace: $WORKSPACE_DIR)"
 
+  poll_cycle=0
   while true; do
+    poll_cycle=$((poll_cycle + 1))
+    if (( poll_cycle % CHATS_SYNC_EVERY == 0 )); then
+      sync_chats_from_drive
+    fi
+
     # Move new prompt files from Drive inbox/ to local inbox/
     rclone move "$REMOTE_NAME:$BRIDGE_ROOT/inbox" "$LOCAL_DIR/inbox" \
       --include "*.md" --include "*.txt" --quiet || true

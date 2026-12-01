@@ -10,23 +10,34 @@ rclone config
 
 Sign in with the **same Google account** connected to your cloud AI (Gemini, Claude, or ChatGPT).
 
+Create the Drive folder structure:
+
+```bash
+rclone mkdir gdrive:AntiGem_Bridge/inbox
+rclone mkdir gdrive:AntiGem_Bridge/running
+rclone mkdir gdrive:AntiGem_Bridge/outbox
+rclone mkdir gdrive:AntiGem_Bridge/chats
+rclone mkdir gdrive:AntiGem_Bridge/bridger-setup
+```
+
 ## 2. Install Scripts & Configure `.env`
 
 ```bash
-mkdir -p ~/.antigem_bridge
+mkdir -p ~/.antigem_bridge ~/.antigem_bridge/chats
 cp scripts/*.sh scripts/*.py scripts/.env.example ~/.antigem_bridge/
 chmod +x ~/.antigem_bridge/antigem_watcher.sh
 cp -n ~/.antigem_bridge/.env.example ~/.antigem_bridge/.env
 chmod 600 ~/.antigem_bridge/.env
 ```
 
-### Toggle Reply Mode (`REPLY_MODE`)
+### Toggle Reply Mode (`REPLY_MODE`) & Error Alerts (`ALERT_ON_ERROR`)
 Edit `~/.antigem_bridge/.env`:
 - `REPLY_MODE=drive` *(default)* — Writes results to `AntiGem_Bridge/outbox/` only (no Gmail App Password needed).
 - `REPLY_MODE=email` — Sends results via Gmail (falls back to Drive `outbox/` if SMTP fails).
 - `REPLY_MODE=both` — Writes to `outbox/` and sends a Gmail notification.
+- `ALERT_ON_ERROR=1` *(default)* — Whenever Gmail credentials are configured in `.env`, any non-zero task exit code automatically fires an `[AntiGem-Alert]` (or `[AntiGem-Alert:<chat_slug>]`) email even when `REPLY_MODE=drive` or `# NOTIFY: none`. Set `ALERT_ON_ERROR=0` to suppress error-alert emails.
 
-If using `email` or `both`, set `GMAIL_ADDRESS`, `GMAIL_APP_PASSWORD`, and optionally `GMAIL_TO_ADDRESS` (see `setup-gmail.md`).
+If using `email`, `both`, or `ALERT_ON_ERROR=1`, set `GMAIL_ADDRESS`, `GMAIL_APP_PASSWORD`, and optionally `GMAIL_TO_ADDRESS` (see `setup-gmail.md`).
 
 ### Choose Default Agentic CLI (`AGENT_BIN`)
 Set `AGENT_BIN` in `~/.antigem_bridge/.env` (or override per task with `# AGENT:`):
@@ -38,8 +49,40 @@ Set `AGENT_BIN` in `~/.antigem_bridge/.env` (or override per task with `# AGENT:
 | Codex | `codex` | `codex exec "<prompt>"` | `~/.codex/config.toml` (`[mcp_servers.bridger]`) |
 | OpenCode | `opencode` | `opencode run "<prompt>"` | `~/.config/opencode/opencode.json` |
 
-## 3. Start the Watcher in tmux
+## 3. Global Agent Error & Completion Reporting Rule
+
+Append the following rule to `~/.gemini/config/GEMINI.md` (for Antigravity `agy`) and/or `~/.claude/CLAUDE.md` (for Claude Code) so local agents always notify your cloud AI on both completion and unrecoverable errors:
+
+```markdown
+## Bridger Cloud Reporting Rule
+- When executing a task triggered via Bridger (or working inside a `Gemini Bridge` workspace), report both **completed deliverables** and **unrecoverable errors/blockers** back to the cloud AI.
+- If the `bridger` MCP server (`gemini_bridge_mcp.py`) is available, call `send_to_gemini` on completion (when requested) and `send_gemini_alert` immediately on any blocking error, crash, or failed build.
+- If MCP is unavailable and `~/.antigem_bridge/.env` has Gmail configured, run `python3 ~/.antigem_bridge/gmail_push.py --tag AntiGem-Alert --subject-suffix "<short summary>" --body "<error details>"` (adding `--chat <chat_slug>` when known).
+```
+
+## 4. Sync Cloud Setup Mirror to Google Drive (`bridger-setup/`)
+
+Mirror the repository's generalized cloud skills and cloud setup entrypoint into Google Drive so any cloud AI (including ones that cannot browse GitHub directly) can self-configure from Drive:
+
+```bash
+# Run from the root of the Saleem7x3/bridger repository
+rclone copy ./cloud-skills gdrive:AntiGem_Bridge/bridger-setup/cloud-skills --quiet
+rclone copyto ./SETUP_CLOUD.md gdrive:AntiGem_Bridge/bridger-setup/SETUP_CLOUD.md --quiet
+
+# Optional: if you have a local MCP_TOOLS_CATALOG.md, mirror it too
+if [[ -f ~/.antigem_bridge/MCP_TOOLS_CATALOG.md ]]; then
+  rclone copyto ~/.antigem_bridge/MCP_TOOLS_CATALOG.md gdrive:AntiGem_Bridge/MCP_TOOLS_CATALOG.md --quiet
+fi
+```
+
+## 5. Start the Watcher in tmux
 
 ```bash
 tmux new -d -s antigem-bridge 'WORKSPACE_DIR=$HOME ~/.antigem_bridge/antigem_watcher.sh'
+```
+
+Verify the Bridger Mini App UI server is healthy:
+
+```bash
+curl -fsS http://127.0.0.1:8788/api/health
 ```

@@ -1,0 +1,94 @@
+---
+name: bridger-core
+description: Delegate lightweight coding, terminal, APK, browser, and local device automation tasks to a local CLI (AntiGem/Antigravity, Claude Code, Codex, OpenCode) via Google Drive (AntiGem_Bridge) using zero-token direct bash/MCP execution or visible agent runs, with Drive-only replies (default) or switchable per-chat Gmail callbacks, while offloading heavy CPU/RAM workloads to the remote cloud VM. Use whenever the user asks to run something on their phone or local machine, check outbox results, queue tasks for local CLIs, handle [To-Gemini]/[AntiGem-Done]/[AntiGem-Alert] callbacks, or automate local repos and Android UI remotely.
+---
+# bridger-core
+
+Orchestrate asynchronous tasks between your cloud AI (Gemini, Claude, ChatGPT) and a local agentic CLI or AntiGem device using the user's `AntiGem_Bridge` Google Drive queue—supporting zero-token direct execution (`# MODE: bash`, `# MODE: mcp`) and local agent runs (`# MODE: agent`), with Drive-only polling (default) and switchable per-chat Gmail Mode callbacks.
+
+## When to Use
+
+- The user asks to run a shell command, inspect or edit a local repo, build/install an APK, or perform local Android/browser automation.
+- The user asks to check `AntiGem_Bridge/outbox/`, inspect task progress, or send follow-up instructions to their device.
+- A `[To-Gemini]`, `[AntiGem-Done:<chat_slug>]`, or `[AntiGem-Alert:<chat_slug>]` email-based trigger fires.
+- A task requires local filesystem, Termux, ADB, or Android Accessibility access that the cloud sandbox cannot reach.
+
+## Compute Routing: Remote Cloud VM vs. Local Device
+
+Before queuing a build, compilation, or heavy data task to a phone or lightweight device, weigh CPU and RAM requirements (unless the user explicitly specifies where to run it):
+
+- **Use the Remote Cloud VM (Cloud Sandbox)** for **high CPU/RAM workloads**: release APKs/AABs with R8 shrinking, NDK/C++/Rust native compilation, large multi-module builds, heavy data/media/ML processing, or tasks prone to Android OOM kills or slow x86-64 QEMU emulation. If the result belongs on the phone (e.g., an APK), compile it in the cloud VM, upload it to Drive, and queue a lightweight `# MODE: bash` task to pull and install it.
+- **Use the Local Device (Bridger)** for **lightweight compute or device-bound tasks**: small/medium incremental debug builds, git/file/shell operations, quick scripts, local repo edits, `adb` commands, local MCP automation, or `agy`/`claude`/`codex`/`opencode` runs on local repos.
+
+## Automatic Google Drive Discovery (No Hardcoded IDs)
+
+Never hardcode another user's Google Drive folder IDs. On the first bridge operation in a chat, discover the user's own `AntiGem_Bridge` folder IDs dynamically:
+
+1. Search Drive for the root folder: `title = 'AntiGem_Bridge' and mimeType = 'application/vnd.google-apps.folder'`.
+2. Inside that root folder (`parentId = '<root_id>'`), locate:
+   - `inbox/` — queue raw `.md` task prompts here.
+   - `running/` — active task markers while executing.
+   - `outbox/` — completed `*_result.md` files (and outgoing `to_gemini_*.md` messages).
+   - `chats/` — cloud chat registry (`<chat_slug>.json`) synced to the local Bridger Mini App UI.
+   - `bridger-setup/` — optional local-mirrored `cloud-skills/` and `SETUP_CLOUD.md`.
+   - `MCP_TOOLS_CATALOG.md` (optional) — catalog of local HTTP MCP tools (`android`, `browser`, `jarvis`, `notes`, `extension_developer`).
+3. If `inbox/`, `outbox/`, or `chats/` does not exist yet under `AntiGem_Bridge`, create it as a Drive folder.
+
+## Optional Task Headers (Top of `.md` File)
+
+Headers may appear in any order within the first 15 lines of the file and are stripped before execution:
+
+- `# MODE: bash` (direct `bash -euo pipefail`, 0 agent tokens), `# MODE: mcp` (direct JSON-RPC via `direct_mcp_runner.py`, 0 agent tokens), or `# MODE: agent` (default — runs configured local CLI).
+- `# AGENT: agy`, `# AGENT: claude`, `# AGENT: codex`, or `# AGENT: opencode` (overrides `.env` `AGENT_BIN` for `# MODE: agent`).
+- `# REPLY: drive` (default — writes to `outbox/`), `# REPLY: email` (sends Gmail, falls back to Drive if SMTP fails), or `# REPLY: both` (writes `outbox/` + sends Gmail callback).
+- `# NOTIFY: none` / `# NOTIFY: email` (legacy alias when `# REPLY:` is omitted: `none` → `drive`, `email` → `both`).
+- `# PROJECT: <project_name>` (default `Gemini Bridge`; scopes execution to the resolved project directory).
+- `# CHAT: <chat_slug>` (snake_case identifier matching `[a-zA-Z0-9_-]+`, e.g., `movin_apk_build`; REQUIRED whenever `# REPLY: email`/`both` or `# NOTIFY: email` is used so callbacks route strictly back to this chat).
+- `# HOP: <current>/<max>` (e.g., `# HOP: 1/3` — caps autonomous Build → Fail → Fix → Verify loops).
+- `# BATCH: <batch_id> <total>` (e.g., `# BATCH: batch_01 3` — runs up to `MAX_WORKERS=3` concurrently and holds `[AntiGem-Done:<chat_slug>]` until all `<total>` tasks finish).
+
+Note: When `ALERT_ON_ERROR=1` (default) and Gmail credentials exist in `~/.antigem_bridge/.env`, any non-zero exit code automatically fires `[AntiGem-Alert]` (or `[AntiGem-Alert:<chat_slug>]`) even if `# REPLY: drive` / `# NOTIFY: none` was used.
+
+## Per-Chat Registry & Gmail Mode Auto-Provisioning
+
+To make the current cloud chat selectable in the local Bridger Mini App's **Target Chat** dropdown and route Gmail callbacks cleanly:
+
+1. Choose a concise, unique `snake_case` `<chat_slug>` reflecting the chat's topic (e.g., `bridger_upgrade` or `android_release`).
+2. **Register the chat in Drive (`AntiGem_Bridge/chats/<chat_slug>.json`)**: upload a raw JSON file (`mime_type: "application/octet-stream"`, never Google Docs conversion) with:
+   ```json
+   {
+     "slug": "<chat_slug>",
+     "title": "<Human-readable chat title>",
+     "updated_at": "<ISO-8601 UTC timestamp>",
+     "notify_mode": "drive"
+   }
+   ```
+   Set `"notify_mode"` to `"email"` or `"both"` when Gmail callbacks are enabled for this chat. The local watcher syncs `chats/*.json` to `~/.antigem_bridge/chats/` and exposes them at `GET /api/chats`.
+3. **Provision per-chat Gmail schedules (when using Gmail Mode)**:
+   - Check existing email-based schedules (e.g., `schedules:list`) for `subject:"[AntiGem-Done:<chat_slug>]"` and `subject:"[AntiGem-Alert:<chat_slug>]"`.
+   - If missing, create email-based schedules for `subject:"[AntiGem-Done:<chat_slug>]"` and `subject:"[AntiGem-Alert:<chat_slug>]"` (plus optionally `subject:"[To-Gemini:<chat_slug>]"` if the user wants to push ad-hoc messages from the Mini App UI straight into this chat).
+4. Include both `# REPLY: both` (or `# NOTIFY: email`) and `# CHAT: <chat_slug>` on every Gmail Mode task queued from this chat.
+
+## Choosing the Right Mode
+
+- Prefer `# MODE: bash` for deterministic shell, git, file, build, or log commands (zero local LLM tokens, finishes in seconds).
+- Prefer `# MODE: mcp` for direct single/multi-step Android, Browser, Notes, or Jarvis MCP tool calls (pass a JSON object or array `[{"server": "android|browser|jarvis|notes|extension_developer", "tool": "...", "args": {...}}]`; read `MCP_TOOLS_CATALOG.md` from `AntiGem_Bridge` if unsure of parameter names).
+- Use `# MODE: agent` when local multi-file reasoning, iterative debugging, or adaptive multi-screen UI loops are needed.
+
+## Steps
+
+1. **Discover `AntiGem_Bridge` folder IDs** (if not already resolved in this chat).
+2. **Write a crisp, self-contained task file** (`task_<nnn>_<short_slug>.md`) with the appropriate headers.
+3. **Upload as a raw `.md` file (never auto-convert to Google Docs)**:
+   - Write the file locally in your sandbox and upload to `AntiGem_Bridge/inbox/` using raw binary upload (`mime_type: "application/octet-stream"`).
+4. **Wait or Return Based on Reply Mode**:
+   - **Drive / Timer Mode (`# REPLY: drive` or `# NOTIFY: none`)**: The local watcher polls every ~10 seconds. Wait in short bursts (~15s for `bash`/`mcp`; ~25–40s for `agent`), checking `outbox/` and `running/` until `<filename_stem>_result.md` appears.
+   - **Gmail Mode (`# REPLY: both`/`email` + `# CHAT: <chat_slug>`)**: End your turn after uploading and let `[AntiGem-Done:<chat_slug>]` or `[AntiGem-Alert:<chat_slug>]` wake this chat when done.
+5. **Read results thoroughly**:
+   - Read the full `*_result.md` file(s) from `outbox/`.
+   - In a `# HOP: current/max` loop, if Exit Code != 0 and `current < max`, queue a targeted fix with `# HOP: (current+1)/max`; otherwise report the complete outcome to the user.
+
+## Gotchas
+
+- Never upload task files or `chats/<chat_slug>.json` as `text/markdown` or Google Docs—`rclone` ignores Google Docs native files. Always upload raw bytes (`application/octet-stream`).
+- Never kill the `antigem-bridge` `tmux` session mid-task without a detached delay (e.g., `(sleep 15; ...) &`), or the watcher will terminate before uploading `outbox/`.
