@@ -909,12 +909,12 @@ class BridgerBackend:
     def _resolve_harness_project_dir(self, project: str = "") -> Path:
         clean = (project or "").strip()
         if clean:
-            cand = Path(clean).expanduser()
-            if cand.is_dir():
-                return cand.resolve()
             proj_cand = self.projects_root / clean
             if proj_cand.is_dir():
                 return proj_cand.resolve()
+            cand = Path(clean).expanduser()
+            if cand.is_absolute() and cand.is_dir():
+                return cand.resolve()
         # Default to first project under projects_root that has .bridger/
         if self.projects_root.is_dir():
             for p in sorted(self.projects_root.iterdir()):
