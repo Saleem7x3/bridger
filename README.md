@@ -1,6 +1,6 @@
 # Bridger — Turn Any Cloud Chatbot into a Local Autonomous Agent (Like Hermes / OpenClaw)
 
-**You type a prompt in Gemini, Claude, or ChatGPT—and your phone actually does the work.**
+**You type a prompt in Gemini, Claude, or ChatGPT—and your phone/PC does the work.**
 
 **Bridger** connects any Drive-connected cloud AI chatbot (**Gemini, Claude, ChatGPT**, etc.) with local agentic CLIs (**Antigravity, Claude Code, Codex, OpenCode, AntiGem**) and your phone's built-in tools. **No VPS, no port forwarding, no webhooks—just Google Drive.**
 
