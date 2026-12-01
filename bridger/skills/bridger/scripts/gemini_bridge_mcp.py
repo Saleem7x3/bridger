@@ -13,7 +13,7 @@ import subprocess
 import sys
 
 PROTOCOL_VERSION = "2024-11-05"
-SERVER_INFO = {"name": "gemini_bridge_mcp", "version": "1.0.0"}
+SERVER_INFO = {"name": "gemini_bridge_mcp", "version": "2.3.0"}
 DEFAULT_GMAIL_PUSH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "gmail_push.py")
 CHAT_SLUG_RE = re.compile(r"^[a-zA-Z0-9_-]+$")
 
@@ -315,7 +315,26 @@ def handle_request(req: dict) -> dict | None:
     }
 
 
+def _ensure_bridger_running() -> None:
+    """Trigger idempotent bridger_autostart.sh completely detached so MCP stdio stays clean."""
+    script = os.path.join(os.path.dirname(os.path.abspath(__file__)), "bridger_autostart.sh")
+    if not os.path.isfile(script):
+        return
+    try:
+        subprocess.Popen(
+            ["bash", script],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            close_fds=True,
+            start_new_session=True,
+        )
+    except OSError:
+        pass
+
+
 def main() -> int:
+    _ensure_bridger_running()
     for raw_line in sys.stdin:
         line = raw_line.strip()
         if not line:

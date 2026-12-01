@@ -63,15 +63,15 @@ if [[ -f ~/.antigem_bridge/MCP_TOOLS_CATALOG.md ]]; then
 fi
 ```
 
-### 7. Start the Watcher & Verify Health
-Start (or restart) the background watcher in `tmux` and confirm the local Mini App API server responds:
+### 7. Enable Zero-Touch Auto-Start & Verify Health
+Install the one-time auto-start hooks so Bridger automatically starts on every future AntiGem session (no manual commands needed), then verify health:
 
 ```bash
-tmux has-session -t antigem-bridge 2>/dev/null || \
-  tmux new -d -s antigem-bridge 'WORKSPACE_DIR=$HOME ~/.antigem_bridge/antigem_watcher.sh'
+chmod +x ~/.antigem_bridge/bridger_autostart.sh ~/.antigem_bridge/install_autostart.sh
+~/.antigem_bridge/install_autostart.sh --install
 sleep 2
+~/.antigem_bridge/install_autostart.sh --status
 curl -fsS http://127.0.0.1:8788/api/health
-curl -fsS http://127.0.0.1:8788/api/chats
 ```
 
 When finished, tell the user:

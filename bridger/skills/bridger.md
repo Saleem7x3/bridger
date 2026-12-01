@@ -16,7 +16,7 @@ Bridger connects any Drive-connected cloud AI chatbot (Gemini, Claude, ChatGPT) 
 3. Copy the scripts from `bridger/scripts/` into `~/.antigem_bridge/` without overwriting an existing `~/.antigem_bridge/.env`.
 4. Help the user sign in to Google Drive (`rclone config`, remote `gdrive`) using the **same Google account** as their cloud AI.
 5. Only if the user chose `email` or `both`, walk them through creating a 16-character Google App Password (see `bridger/setup-gmail.md`) and saving `GMAIL_ADDRESS`, `GMAIL_APP_PASSWORD`, and optional `GMAIL_TO_ADDRESS` in `~/.antigem_bridge/.env` (`chmod 600`).
-6. Optionally register `gemini_bridge_mcp.py` in the chosen CLI's MCP config (see `bridger/setup.md`) and start the `antigem-bridge` `tmux` session.
+6. Run `~/.antigem_bridge/install_autostart.sh --install` once to register `gemini_bridge_mcp.py` and install the zero-touch auto-start hooks so Bridger starts automatically on every AntiGem session with no manual commands.
 
 ## Reference Guides
 

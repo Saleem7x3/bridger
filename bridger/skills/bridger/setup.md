@@ -82,11 +82,17 @@ if [[ -f ~/.antigem_bridge/MCP_TOOLS_CATALOG.md ]]; then
 fi
 ```
 
-## 5. Start the Watcher in tmux
+## 5. Enable Zero-Touch Auto-Start (One-Time)
+
+Install the auto-start hooks once so Bridger starts automatically every time you open AntiGem (via `gemini_bridge_mcp.py` session boot + shell RC fallback) — no manual commands required on future sessions:
 
 ```bash
-tmux new -d -s antigem-bridge 'WORKSPACE_DIR=$HOME ~/.antigem_bridge/antigem_watcher.sh'
+chmod +x ~/.antigem_bridge/bridger_autostart.sh ~/.antigem_bridge/install_autostart.sh
+~/.antigem_bridge/install_autostart.sh --install
+~/.antigem_bridge/install_autostart.sh --status
 ```
+
+To temporarily disable auto-start without uninstalling, set `BRIDGER_AUTOSTART=0` in `~/.antigem_bridge/.env` (or run `~/.antigem_bridge/install_autostart.sh --uninstall`).
 
 Verify the Bridger Mini App UI server is healthy:
 
