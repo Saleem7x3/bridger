@@ -2,6 +2,9 @@
 
 **You type a prompt in Gemini, Claude, or ChatGPT—and your phone/PC does the work.**
 
+> [!TIP]
+> **Highlight:** Through Bridger, you can use the **Neon** model in **Antigravity**—letting it drive your local workspaces, terminal, and tools seamlessly.
+
 **Bridger** connects any Drive-connected cloud AI chatbot (**Gemini, Claude, ChatGPT**, etc.) with local agentic CLIs (**Antigravity, Claude Code, Codex, OpenCode, AntiGem**) and your phone's built-in tools. **No VPS, no port forwarding, no webhooks—just Google Drive.**
 
 You do **not** need to memorize terminal commands or manually run `pip install` steps—both your local CLI and your cloud AI can self-configure from this repository in two pastes.
