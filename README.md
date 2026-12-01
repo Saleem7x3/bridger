@@ -1,4 +1,6 @@
-# Bridger — Turn Any Cloud Chatbot into a Local Autonomous Agent (Like Hermes / OpenClaw)
+# Bridger — Use Gemini Neon model in Agentic CLIs like Antigravity🔥
+
+Turn Any Cloud Chatbot into a Local Autonomous Agent (Like Hermes / OpenClaw)
 
 **You type a prompt in Gemini, Claude, or ChatGPT—and your phone/PC does the work.**
 
