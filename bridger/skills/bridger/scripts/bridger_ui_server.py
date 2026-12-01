@@ -32,6 +32,10 @@ if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
 import bridge_log  # noqa: E402
+try:
+    import bridger_harness  # noqa: E402
+except ImportError:
+    bridger_harness = None  # type: ignore[assignment]
 
 DEFAULT_HOST = "127.0.0.1"
 DEFAULT_PORT = int(os.environ.get("BRIDGER_UI_PORT", "8788"))
@@ -892,6 +896,62 @@ class BridgerBackend:
                 "status_detail": f"Saved to {filename}",
             }
         )
+
+    def _resolve_harness_project_dir(self, project: str = "") -> Path:
+        clean = (project or "").strip()
+        if clean:
+            cand = Path(clean).expanduser()
+            if cand.is_dir():
+                return cand.resolve()
+            proj_cand = self.projects_root / clean
+            if proj_cand.is_dir():
+                return proj_cand.resolve()
+        # Default to first project under projects_root that has .bridger/
+        if self.projects_root.is_dir():
+            for p in sorted(self.projects_root.iterdir()):
+                if p.is_dir() and (p / ".bridger").is_dir():
+                    return p.resolve()
+        return self.projects_root
+
+    def get_harness_state(self, project: str = "") -> dict:
+        target_dir = self._resolve_harness_project_dir(project)
+        bridger_dir = target_dir / ".bridger"
+        state_obj: dict = {}
+        if (bridger_dir / "state.json").is_file():
+            try:
+                raw = json.loads((bridger_dir / "state.json").read_text(encoding="utf-8", errors="replace"))
+                if isinstance(raw, dict):
+                    state_obj = raw
+            except (OSError, ValueError):
+                state_obj = {}
+
+        recent_progress: list[dict] = []
+        checkpoints: list[dict] = []
+        if bridger_harness is not None and target_dir.is_dir():
+            recent_progress = bridger_harness.read_recent_progress(bridger_dir, limit=15)
+            checkpoints = bridger_harness.list_checkpoints(target_dir, limit=15)
+
+        return {
+            "ok": True,
+            "project": project or target_dir.name,
+            "workdir": str(target_dir),
+            "initialized": bridger_dir.is_dir(),
+            "repo_map_exists": (bridger_dir / "repo_map.md").is_file(),
+            "state": state_obj,
+            "recent_progress": recent_progress,
+            "checkpoints": checkpoints,
+        }
+
+    def rollback_harness_checkpoint(self, payload: dict) -> tuple[int, dict]:
+        if bridger_harness is None:
+            return 500, {"ok": False, "error": "bridger_harness module not available"}
+        ref = str(payload.get("ref") or "").strip()
+        project = str(payload.get("project") or "").strip()
+        if not ref:
+            return 400, {"ok": False, "error": "Checkpoint ref is required."}
+        target_dir = self._resolve_harness_project_dir(project)
+        ok, msg = bridger_harness.rollback_checkpoint(target_dir, ref)
+        return (200 if ok else 400), {"ok": ok, "message": msg, "workdir": str(target_dir), "ref": ref}
 
     def get_chats(self) -> dict:
         """Read synced cloud chat registry entries from ~/.antigem_bridge/chats/*.json."""
@@ -1863,6 +1923,11 @@ def make_handler(backend: BridgerBackend) -> type[BaseHTTPRequestHandler]:
                     self._send_json(200, backend.get_chats())
                     return
 
+                if path == "/api/harness/state":
+                    project = qs.get("project", [""])[0]
+                    self._send_json(200, backend.get_harness_state(project=project))
+                    return
+
                 if path == "/api/health":
                     self._send_json(
                         200,
@@ -1940,6 +2005,11 @@ def make_handler(backend: BridgerBackend) -> type[BaseHTTPRequestHandler]:
 
                 if path == "/api/send-to-gemini":
                     code, data = backend.send_to_gemini(payload)
+                    self._send_json(code, data)
+                    return
+
+                if path == "/api/harness/rollback":
+                    code, data = backend.rollback_harness_checkpoint(payload)
                     self._send_json(code, data)
                     return
 

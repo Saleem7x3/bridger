@@ -112,7 +112,8 @@ If you want Bridger to **email** you (or wake up email-triggered cloud Gemini se
 
 * **Works with Any Drive-Connected Cloud AI:** Trigger tasks from Gemini, Claude, ChatGPT, or any assistant that can read and write Google Drive files.
 * **Drives Any Local Agentic CLI:** Route tasks to **Antigravity (`agy`)**, **Claude Code (`claude`)**, **Codex (`codex`)**, or **OpenCode (`opencode`)**—globally or per task.
-* **Generalized Cloud Skill Packs (`cloud-skills/`):** Drop-in orchestration skills for single tasks (`bridger-core`), parallel fan-out (`spawn-subagents`), two-tier swarms (`spawn-mini-swarm`), and cloud/phone Android builds (`android-dev`).
+* **Dual-Layer Agentic Harness (`# MODE: harness` + `harness-mode`):** Combines fast Cloud-Sandbox iteration (`git bundle` transport) with a local Control Plane offering token-budgeted Repo Maps (`bridger_repo_map.py`), `.bridger/state.json` checklists, hidden git checkpoints & rollback, `git worktree` parallel isolation, deterministic `# VERIFY:` hooks, raw log offloading, and a 3-strike doom-loop breaker.
+* **Generalized Cloud Skill Packs (`cloud-skills/`):** Drop-in orchestration skills for single tasks (`bridger-core`), IDE-grade engineering loops (`harness-mode`), parallel fan-out (`spawn-subagents`), two-tier swarms (`spawn-mini-swarm`), and cloud/phone Android builds (`android-dev`).
 * **Per-Chat Routing & Live Target Chat Dropdown:** Cloud chats register in `AntiGem_Bridge/chats/<chat_slug>.json`, sync locally, and populate the **Target Chat** selector in the Bridger Mini App UI (`http://127.0.0.1:8788`).
 * **Toggleable Replies (`drive` / `email` / `both`) + `ALERT_ON_ERROR=1`:** Start immediately with Drive-only replies, or turn on Gmail notifications and automatic error alerts.
 * **Fast Zero-Token Tasks:** Run quick shell commands or direct phone, browser, and notes MCP tools without spending extra AI tokens.

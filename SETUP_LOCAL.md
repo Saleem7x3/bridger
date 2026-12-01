@@ -33,6 +33,7 @@ rclone mkdir gdrive:AntiGem_Bridge/inbox
 rclone mkdir gdrive:AntiGem_Bridge/running
 rclone mkdir gdrive:AntiGem_Bridge/outbox
 rclone mkdir gdrive:AntiGem_Bridge/chats
+rclone mkdir gdrive:AntiGem_Bridge/context
 rclone mkdir gdrive:AntiGem_Bridge/bridger-setup
 ```
 

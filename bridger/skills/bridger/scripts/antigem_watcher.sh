@@ -67,6 +67,8 @@ CHATS_SYNC_EVERY="${CHATS_SYNC_EVERY:-6}"
 SHOW_IN_UI="1"
 JARVIS_RUNNER="${JARVIS_RUNNER:-$LOCAL_DIR/jarvis_runner.py}"
 DIRECT_MCP_RUNNER="${DIRECT_MCP_RUNNER:-$LOCAL_DIR/direct_mcp_runner.py}"
+BRIDGER_HARNESS="${BRIDGER_HARNESS:-$LOCAL_DIR/bridger_harness.py}"
+BRIDGER_REPO_MAP="${BRIDGER_REPO_MAP:-$LOCAL_DIR/bridger_repo_map.py}"
 GMAIL_PUSH="${GMAIL_PUSH:-$LOCAL_DIR/gmail_push.py}"
 BRIDGER_UI_SERVER="${BRIDGER_UI_SERVER:-$LOCAL_DIR/bridger_ui_server.py}"
 BRIDGER_UI_PORT="${BRIDGER_UI_PORT:-8788}"
@@ -103,6 +105,7 @@ parse_task_file() {
   local saw_reply=0
   TASK_MODE="agent"
   TASK_AGENT="$AGENT_BIN"
+  TASK_AGENT_EXPLICIT=0
   TASK_PROJECT=""
   TASK_REPLY="$REPLY_MODE"
   TASK_NOTIFY="none"
@@ -110,6 +113,11 @@ parse_task_file() {
   TASK_HOP=""
   TASK_BATCH_ID=""
   TASK_BATCH_TOTAL=""
+  TASK_PHASE="act"
+  TASK_VERIFY=""
+  TASK_CHECKPOINT="1"
+  TASK_WORKTREE=""
+  TASK_ALLOW_DANGEROUS="0"
   : > "$prompt_out_file"
 
   while IFS= read -r line || [[ -n "$line" ]]; do
@@ -119,12 +127,36 @@ parse_task_file() {
     if [[ "$emitted_content" -eq 0 && "$line_num" -le 15 && "$in_fence" -eq 0 ]]; then
       if [[ "$line" =~ ^[[:space:]]*\`\`\` ]]; then
         in_fence=1
-      elif [[ "$line" =~ ^#[[:space:]]*MODE:[[:space:]]*(bash|mcp|agent|BASH|MCP|AGENT)[[:space:]]*$ ]]; then
+      elif [[ "$line" =~ ^#[[:space:]]*MODE:[[:space:]]*(bash|mcp|agent|harness|BASH|MCP|AGENT|HARNESS)[[:space:]]*$ ]]; then
         TASK_MODE="${BASH_REMATCH[1],,}"
         saw_header=1
         continue
-      elif [[ "$line" =~ ^#[[:space:]]*AGENT:[[:space:]]*(agy|claude|codex|opencode|AGY|CLAUDE|CODEX|OPENCODE)[[:space:]]*$ ]]; then
+      elif [[ "$line" =~ ^#[[:space:]]*AGENT:[[:space:]]*(none|agy|claude|codex|opencode|NONE|AGY|CLAUDE|CODEX|OPENCODE)[[:space:]]*$ ]]; then
         TASK_AGENT="${BASH_REMATCH[1],,}"
+        TASK_AGENT_EXPLICIT=1
+        saw_header=1
+        continue
+      elif [[ "$line" =~ ^#[[:space:]]*PHASE:[[:space:]]*(plan|act|PLAN|ACT)[[:space:]]*$ ]]; then
+        TASK_PHASE="${BASH_REMATCH[1],,}"
+        saw_header=1
+        continue
+      elif [[ "$line" =~ ^#[[:space:]]*VERIFY:[[:space:]]*(.+)$ ]]; then
+        trimmed="$(_trim_ws "${BASH_REMATCH[1]}")"
+        if [[ -n "$trimmed" ]]; then
+          TASK_VERIFY="$trimmed"
+          saw_header=1
+          continue
+        fi
+      elif [[ "$line" =~ ^#[[:space:]]*CHECKPOINT:[[:space:]]*(0|1)[[:space:]]*$ ]]; then
+        TASK_CHECKPOINT="${BASH_REMATCH[1]}"
+        saw_header=1
+        continue
+      elif [[ "$line" =~ ^#[[:space:]]*WORKTREE:[[:space:]]*([A-Za-z0-9._/-]+)[[:space:]]*$ ]]; then
+        TASK_WORKTREE="${BASH_REMATCH[1]}"
+        saw_header=1
+        continue
+      elif [[ "$line" =~ ^#[[:space:]]*ALLOW_DANGEROUS:[[:space:]]*(0|1)[[:space:]]*$ ]]; then
+        TASK_ALLOW_DANGEROUS="${BASH_REMATCH[1]}"
         saw_header=1
         continue
       elif [[ "$line" =~ ^#[[:space:]]*REPLY:[[:space:]]*(drive|email|both|DRIVE|EMAIL|BOTH)[[:space:]]*$ ]]; then
@@ -303,6 +335,45 @@ run_mcp() {
     cd "$task_workdir"
     python3 "$DIRECT_MCP_RUNNER" --payload-file "$payload_file"
   )
+}
+
+run_harness() {
+  local body_file="$1"
+  local task_workdir="${2:-$WORKSPACE_DIR}"
+  local task_project="$3"
+  local base_name="$4"
+  local task_phase="$5"
+  local task_agent="$6"
+  local task_verify="$7"
+  local task_checkpoint="$8"
+  local task_worktree="$9"
+  local allow_dangerous="${10:-0}"
+  if [[ ! -f "$BRIDGER_HARNESS" ]]; then
+    echo "[AntiGem Bridge] ERROR: Harness runner not found at $BRIDGER_HARNESS" >&2
+    return 1
+  fi
+  local h_args=(
+    run
+    --workdir "$task_workdir"
+    --project "$task_project"
+    --task "$base_name"
+    --body-file "$body_file"
+    --phase "$task_phase"
+    --agent "$task_agent"
+    --checkpoint "$task_checkpoint"
+    --jarvis-runner "$JARVIS_RUNNER"
+    --sync-drive
+  )
+  if [[ -n "$task_verify" ]]; then
+    h_args+=(--verify "$task_verify")
+  fi
+  if [[ -n "$task_worktree" ]]; then
+    h_args+=(--worktree "$task_worktree")
+  fi
+  if [[ "$allow_dangerous" == "1" ]]; then
+    h_args+=(--allow-dangerous)
+  fi
+  python3 "$BRIDGER_HARNESS" "${h_args[@]}"
 }
 
 _has_agent_output() {
@@ -534,7 +605,15 @@ process_task() {
   task_hop="$TASK_HOP"
   task_batch_id="$TASK_BATCH_ID"
   task_batch_total="$TASK_BATCH_TOTAL"
-  if [[ "$task_mode" == "agent" ]]; then
+  local task_phase="$TASK_PHASE"
+  local task_verify="$TASK_VERIFY"
+  local task_checkpoint="$TASK_CHECKPOINT"
+  local task_worktree="$TASK_WORKTREE"
+  local task_allow_dangerous="$TASK_ALLOW_DANGEROUS"
+  if [[ "$task_mode" == "harness" && "$TASK_AGENT_EXPLICIT" -eq 0 ]]; then
+    task_agent="none"
+  fi
+  if [[ "$task_mode" == "agent" || "$task_mode" == "harness" ]]; then
     display_agent="$task_agent"
   else
     display_agent="none"
@@ -587,6 +666,36 @@ process_task() {
       printf "%s" "$output" > "$ui_out_tmp"
       python3 "$HOME/.antigem_bridge/ui_activity_logger.py" finish --task "$base_name" --mode "mcp" --exit-code "$exit_code" --input-file "$prompt_tmp" --output-file "$ui_out_tmp" >/dev/null 2>&1 || true
       rm -f "$ui_out_tmp"
+      ;;
+    harness)
+      if [[ -n "$TASK_PROJECT" ]]; then
+        if [[ -d "$TASK_PROJECT" ]]; then
+          task_project="$(basename "$TASK_PROJECT")"
+          task_workdir="$TASK_PROJECT"
+        elif [[ -d "$HOME/projects/$TASK_PROJECT" ]]; then
+          task_project="$TASK_PROJECT"
+          task_workdir="$HOME/projects/$TASK_PROJECT"
+        else
+          ensure_out="$(resolve_project_workdir "$TASK_PROJECT" 2>&1)"
+          prep_rc=$?
+          if [[ "$prep_rc" -eq 0 ]]; then
+            task_project="${ensure_out%%$'\n'*}"
+            task_workdir="${ensure_out#*$'\n'}"
+          else
+            output="[AntiGem Bridge] ERROR: Could not resolve project '$TASK_PROJECT': $ensure_out"
+            exit_code=1
+          fi
+        fi
+      fi
+      if [[ "$exit_code" -eq 0 ]]; then
+        python3 "$HOME/.antigem_bridge/ui_activity_logger.py" start --task "$base_name" --mode "harness" >/dev/null 2>&1 || true
+        output="$(run_harness "$prompt_tmp" "$task_workdir" "$task_project" "$base_name" "$task_phase" "$task_agent" "$task_verify" "$task_checkpoint" "$task_worktree" "$task_allow_dangerous" 2>&1)"
+        exit_code=$?
+        ui_out_tmp="$(mktemp)"
+        printf "%s" "$output" > "$ui_out_tmp"
+        python3 "$HOME/.antigem_bridge/ui_activity_logger.py" finish --task "$base_name" --mode "harness" --exit-code "$exit_code" --input-file "$prompt_tmp" --output-file "$ui_out_tmp" >/dev/null 2>&1 || true
+        rm -f "$ui_out_tmp"
+      fi
       ;;
     agent|*)
       if [[ -n "$TASK_PROJECT" ]]; then

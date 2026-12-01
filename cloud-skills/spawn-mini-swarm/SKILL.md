@@ -29,6 +29,6 @@ Execute large, deeply parallel workloads using a two-tier swarm: launch parallel
 
 ## Gotchas
 
-- Never allow two parallel branches or internal subagents to write to the same file at the same time. Partition write ownership strictly by directory or file path.
+- Never allow two parallel branches or internal subagents to write to the same working tree simultaneously. Use `# MODE: harness` + `# CHECKPOINT: 1` + a unique `# WORKTREE: <branch>` per branch (or partition write ownership strictly by directory).
 - Keep top-level local branches to at most 3 (`MAX_WORKERS=3`) and internal local subagents to 2 to 3 per branch so the device stays responsive and within RAM limits.
 - Explicitly instruct each local agent to wait for all of its internal subagents to finish before returning, so partial results are never uploaded early.

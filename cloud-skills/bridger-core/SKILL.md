@@ -30,6 +30,7 @@ Never hardcode another user's Google Drive folder IDs. On the first bridge opera
    - `running/` — active task markers while executing.
    - `outbox/` — completed `*_result.md` files (and outgoing `to_gemini_*.md` messages).
    - `chats/` — cloud chat registry (`<chat_slug>.json`) synced to the local Bridger Mini App UI.
+   - `context/` — synced per-project `.bridger/repo_map.md` and `state.json` snapshots.
    - `bridger-setup/` — optional local-mirrored `cloud-skills/` and `SETUP_CLOUD.md`.
    - `MCP_TOOLS_CATALOG.md` (optional) — catalog of local HTTP MCP tools (`android`, `browser`, `jarvis`, `notes`, `extension_developer`).
 3. If `inbox/`, `outbox/`, or `chats/` does not exist yet under `AntiGem_Bridge`, create it as a Drive folder.
@@ -38,7 +39,8 @@ Never hardcode another user's Google Drive folder IDs. On the first bridge opera
 
 Headers may appear in any order within the first 15 lines of the file and are stripped before execution:
 
-- `# MODE: bash` (direct `bash -euo pipefail`, 0 agent tokens), `# MODE: mcp` (direct JSON-RPC via `direct_mcp_runner.py`, 0 agent tokens), or `# MODE: agent` (default — runs configured local CLI).
+- `# MODE: bash` (direct `bash -euo pipefail`, 0 tokens), `# MODE: mcp` (direct JSON-RPC via `direct_mcp_runner.py`, 0 tokens), `# MODE: harness` (local harness runtime with hidden git checkpoints, `# VERIFY:` gates, `# WORKTREE:` isolation, log offloading, and 3-strike doom-loop breaker), or `# MODE: agent` (default — runs configured local CLI).
+- `# PHASE: plan|act`, `# VERIFY: <cmd>`, `# CHECKPOINT: 0|1`, `# WORKTREE: <branch>` (optional `harness` mode controls).
 - `# AGENT: agy`, `# AGENT: claude`, `# AGENT: codex`, or `# AGENT: opencode` (overrides `.env` `AGENT_BIN` for `# MODE: agent`).
 - `# REPLY: drive` (default — writes to `outbox/`), `# REPLY: email` (sends Gmail, falls back to Drive if SMTP fails), or `# REPLY: both` (writes `outbox/` + sends Gmail callback).
 - `# NOTIFY: none` / `# NOTIFY: email` (legacy alias when `# REPLY:` is omitted: `none` → `drive`, `email` → `both`).
