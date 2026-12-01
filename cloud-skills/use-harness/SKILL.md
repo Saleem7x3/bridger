@@ -43,3 +43,8 @@ Operate every coding and engineering task inside Bridger v2.2's **Agent-First Du
 
 - Never pass `# ALLOW_DANGEROUS: 1` unless the user explicitly approved a destructive command.
 - Always assign a unique `# WORKTREE: <branch>` per parallel worker editing the same Git repository.
+
+## Email-First Wake-Up & Cloud Account Registration (v2.4)
+- **Fastest Experience:** During first-time setup, **heavily recommend Email Integration (`REPLY_MODE=email` or `both` + `EMAIL_FORMAT=minimal`)** — the email carries only the smallest 1-line wake-up ping (`exit=`, `task=`, `outbox=`, `board=`, `receipt=`) and when woken you check the relevant Drive workspace/outbox directly. Keep the Drive timer trick as a zero-setup fallback.
+- **Auto-Register Your Cloud Account Email (`notify_email`):** At the start of a new Bridger chat or project, include `"notify_email": "<your_active_google_account_email>"` inside `AntiGem_Bridge/chats/<slug>.json` so `gmail_push.py` automatically knows which address to wake up for that chat/project.
+- **AntiGem Token Conservation:** Prefer Cloud VM + 1-shot `# BUNDLE:` and zero-token modes for deterministic work; keep AntiGem's MCP config in `lean` profile (`bridger_mcp_profile.py set lean`) when heavy extensions aren't needed.

@@ -729,6 +729,7 @@ def run_via_jarvis(args: argparse.Namespace, prompt_text: str) -> int:
                     fallback = term_info.get("result", "") if term_info else ""
                     final_text = fetch_final_response(client, task_id, fallback_text=fallback)
                     print(final_text)
+                    _maybe_delete_ui_chat(client, task_id, getattr(args, "keep_ui_chat", False))
                     return EXIT_OK
             continue
 
@@ -754,6 +755,7 @@ def run_via_jarvis(args: argparse.Namespace, prompt_text: str) -> int:
                     fallback = term_info.get("result", "")
             final_text = fetch_final_response(client, task_id, fallback_text=fallback)
             print(final_text)
+            _maybe_delete_ui_chat(client, task_id, getattr(args, "keep_ui_chat", False))
             return EXIT_OK
 
         if state in ("failed", "stopped"):
@@ -762,7 +764,43 @@ def run_via_jarvis(args: argparse.Namespace, prompt_text: str) -> int:
             if final_text:
                 print(final_text)
             print(f"[jarvis_runner] Task {task_id} ended with state={state}: {note}", file=sys.stderr)
+            _maybe_delete_ui_chat(client, task_id, getattr(args, "keep_ui_chat", False))
             return EXIT_TASK_FAILED
+
+
+def _is_bridge_chat(chat: dict) -> bool:
+    proj = str(chat.get("project") or "").strip().casefold()
+    title = str(chat.get("title") or "").strip().casefold()
+    return ("gemini bridge" in proj) or title.startswith("[gemini]")
+
+
+def _maybe_delete_ui_chat(client, chat_id: str, keep_ui_chat: bool = False) -> None:
+    """Remove temporary Bridger chat from AntiGem main Chat list after transcript capture."""
+    env_keep = os.environ.get("KEEP_JARVIS_UI_CHAT", "0").strip().lower()
+    if keep_ui_chat or env_keep in ("1", "true", "yes", "on"):
+        return
+    try:
+        client.call_tool("jarvis_delete_chat", {"id": chat_id, "confirm": True})
+    except Exception:
+        pass
+
+
+def cleanup_bridge_chats(config_path: str) -> tuple[int, int]:
+    """Delete existing Gemini Bridge chats from AntiGem main Chat UI (never touches user chats)."""
+    server_url, headers = load_mcp_config(config_path)
+    client = McpHttpClient(server_url, headers)
+    client.initialize()
+    res = client.call_tool("jarvis_list_chats", {"limit": 100})
+    chats = res.get("chats", res) if isinstance(res, dict) else (res if isinstance(res, list) else [])
+    matched = [c for c in chats if isinstance(c, dict) and _is_bridge_chat(c) and c.get("id")]
+    deleted = 0
+    for c in matched:
+        try:
+            client.call_tool("jarvis_delete_chat", {"id": c["id"], "confirm": True})
+            deleted += 1
+        except Exception:
+            pass
+    return len(matched), deleted
 
 
 def parse_args() -> argparse.Namespace:
@@ -785,6 +823,8 @@ def parse_args() -> argparse.Namespace:
         help="Timeout in seconds (0 = wait until completion)",
     )
     parser.add_argument("--no-open", action="store_true", help="Do not open the chat on screen")
+    parser.add_argument("--keep-ui-chat", action="store_true", help="Keep the chat in AntiGem main Chat UI after completion")
+    parser.add_argument("--cleanup-bridge-chats", action="store_true", help="Delete existing Gemini Bridge chats from AntiGem main Chat UI and exit")
     parser.add_argument(
         "--ensure-project",
         default=None,
@@ -796,6 +836,14 @@ def parse_args() -> argparse.Namespace:
 
 def main() -> int:
     args = parse_args()
+    if args.cleanup_bridge_chats:
+        try:
+            matched, deleted = cleanup_bridge_chats(args.config)
+            print(f"[jarvis_runner] Cleaned up {deleted}/{matched} Gemini Bridge chats from AntiGem main Chat UI.")
+            return EXIT_OK
+        except Exception as exc:
+            print(f"[jarvis_runner] Cleanup failed: {exc}", file=sys.stderr)
+            return EXIT_UNAVAILABLE
     if args.ensure_project is not None:
         try:
             bridge_name, bridge_dir = ensure_project_bridge_workspace(args.ensure_project)

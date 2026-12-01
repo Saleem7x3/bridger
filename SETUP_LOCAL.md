@@ -9,7 +9,7 @@ Follow these steps in order, pausing only when user input, OAuth sign-in, or per
 ### 1. Ask Two Quick Preferences
 Before editing `~/.antigem_bridge/.env`, ask the user:
 1. **Default local CLI (`AGENT_BIN`):** `agy` (Antigravity / AntiGem UI, default), `claude` (Claude Code), `codex` (Codex), or `opencode` (OpenCode)?
-2. **Reply mode (`REPLY_MODE`):** `drive` (Google Drive only, default — zero Gmail setup), `email` (Gmail), or `both` (Drive + Gmail)?
+2. **Reply mode (`REPLY_MODE`):** **Heavily recommend `email` (or `both`) with `EMAIL_FORMAT=minimal`** for the fastest, lowest-latency experience — Bridger sends only a tiny 1-line wake-up email so your cloud AI wakes immediately and reads the relevant Drive workspace/outbox directly. (`drive` with the Drive timer/polling trick remains available as a zero-Gmail fallback.)
 
 ### 2. Check Prerequisites & Install Scripts
 Verify `rclone`, `tmux`, and `python3` exist (ask permission before installing missing packages). Then install Bridger scripts into `~/.antigem_bridge/` **without overwriting an existing `.env`**:
@@ -76,3 +76,13 @@ curl -fsS http://127.0.0.1:8788/api/health
 
 When finished, tell the user:
 > *"Local Bridger setup is complete! Now open Gemini, Claude, or ChatGPT and paste `https://github.com/Saleem7x3/bridger` (or say: `Read AntiGem_Bridge/bridger-setup/SETUP_CLOUD.md from my Google Drive and set up Bridger`)."*
+
+### 8. Optional: Cut AntiGem Token Burn (`bridger_mcp_profile.py`)
+If AntiGem has many extensions/MCP servers enabled simultaneously, every turn re-sends all tool schemas. Switch to the `lean` profile (keeping core bridge servers enabled and disabling unused heavy extensions until needed):
+
+```bash
+python3 ~/.antigem_bridge/bridger_mcp_profile.py audit
+python3 ~/.antigem_bridge/bridger_mcp_profile.py set lean
+# Re-enable everything anytime:
+# python3 ~/.antigem_bridge/bridger_mcp_profile.py set full
+```

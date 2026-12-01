@@ -11,7 +11,7 @@ Bridger connects any Drive-connected cloud AI chatbot (Gemini, Claude, ChatGPT) 
 
 1. Ask the user two quick questions before configuring `~/.antigem_bridge/.env`:
    - **Default CLI:** Which local CLI should Bridger run by default — **Antigravity (`agy`)**, **Claude Code (`claude`)**, **Codex (`codex`)**, or **OpenCode (`opencode`)**?
-   - **Reply mode:** Should Bridger reply via **Google Drive only (`drive`, default)**, **Gmail (`email`)**, or **both (`both`)**?
+   - **Reply mode (heavily recommend Email):** Recommend **`email` (fastest) or `both`** with `EMAIL_FORMAT=minimal` (sends only a tiny 1-line wake-up ping so the cloud AI wakes immediately and checks Drive workspace/outbox). Keep **`drive`** (Drive timer trick) available as a zero-Gmail fallback.
 2. Check prerequisites (`rclone`, `tmux`, `python3`) and ask permission before installing any missing packages.
 3. Copy the scripts from `bridger/scripts/` into `~/.antigem_bridge/` without overwriting an existing `~/.antigem_bridge/.env`.
 4. Help the user sign in to Google Drive (`rclone config`, remote `gdrive`) using the **same Google account** as their cloud AI.

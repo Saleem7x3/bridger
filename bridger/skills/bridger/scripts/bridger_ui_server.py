@@ -2047,6 +2047,21 @@ def make_handler(backend: BridgerBackend) -> type[BaseHTTPRequestHandler]:
                     self._send_html(200, SEND_TO_GEMINI_HTML)
                     return
 
+                if path == "/api/mcp-profile":
+                    script = self.server.backend.bridge_dir / "bridger_mcp_profile.py" if hasattr(self.server, "backend") else (backend.bridge_dir / "bridger_mcp_profile.py")
+                    probe = qs.get("audit", ["0"])[0] == "1"
+                    cmd_arg = "audit" if probe else "status"
+                    if not script.is_file():
+                        self._send_json(404, {"ok": False, "error": "bridger_mcp_profile.py not installed"})
+                        return
+                    proc = subprocess.run([sys.executable, str(script), "--json", cmd_arg], capture_output=True, text=True, timeout=20)
+                    try:
+                        data = json.loads(proc.stdout or "{}")
+                    except ValueError:
+                        data = {"ok": False, "error": proc.stderr or proc.stdout or "Invalid output"}
+                    self._send_json(200 if data.get("ok") else 500, data)
+                    return
+
                 if path == "/api/chats":
                     self._send_json(200, backend.get_chats())
                     return
@@ -2062,7 +2077,7 @@ def make_handler(backend: BridgerBackend) -> type[BaseHTTPRequestHandler]:
                         {
                             "ok": True,
                             "service": "bridger_ui_server",
-                            "version": "2.2.0",
+                            "version": "2.4.0",
                             "pid": os.getpid(),
                             "time_utc": _utc_iso(),
                         },
@@ -2134,6 +2149,29 @@ def make_handler(backend: BridgerBackend) -> type[BaseHTTPRequestHandler]:
                 if path == "/api/send-to-gemini":
                     code, data = backend.send_to_gemini(payload)
                     self._send_json(code, data)
+                    return
+
+                if path == "/api/mcp-profile":
+                    script = backend.bridge_dir / "bridger_mcp_profile.py"
+                    if not script.is_file():
+                        self._send_json(404, {"ok": False, "error": "bridger_mcp_profile.py not installed"})
+                        return
+                    profile = str(payload.get("profile") or "").strip().lower()
+                    server = str(payload.get("server") or "").strip()
+                    if profile in ("lean", "full"):
+                        cmd = [sys.executable, str(script), "--json", "set", profile]
+                    elif server and "enabled" in payload:
+                        subcmd = "enable" if bool(payload.get("enabled")) else "disable"
+                        cmd = [sys.executable, str(script), "--json", subcmd, server]
+                    else:
+                        self._send_json(400, {"ok": False, "error": "Provide profile ('lean'|'full') or server+enabled."})
+                        return
+                    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=15)
+                    try:
+                        data = json.loads(proc.stdout or "{}")
+                    except ValueError:
+                        data = {"ok": False, "error": proc.stderr or proc.stdout or "Profile update failed"}
+                    self._send_json(200 if data.get("ok") else 400, data)
                     return
 
                 if path == "/api/harness/rollback":

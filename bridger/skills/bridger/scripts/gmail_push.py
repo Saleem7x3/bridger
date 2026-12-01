@@ -16,6 +16,7 @@ import sys
 DEFAULT_ENV_PATH = os.path.expanduser("~/.antigem_bridge/.env")
 ALLOWED_TAGS = ("To-Gemini", "AntiGem-Done", "AntiGem-Alert")
 CHAT_SLUG_RE = re.compile(r"^[a-zA-Z0-9_-]+$")
+EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
 SMTP_HOST = "smtp.gmail.com"
 SMTP_PORT = 465
 
@@ -40,6 +41,28 @@ def parse_env_file(env_path: str) -> dict[str, str]:
             if key:
                 values[key] = val
     return values
+
+
+def resolve_chat_notify_email(chat_slug: str, env_path: str) -> str:
+    """Look up optional per-chat notify_email in <bridge_dir>/chats/<chat_slug>.json."""
+    clean = (chat_slug or "").strip()
+    if not clean or not CHAT_SLUG_RE.fullmatch(clean):
+        return ""
+    bridge_dir = os.path.dirname(os.path.abspath(os.path.expanduser(env_path)))
+    chat_json = os.path.join(bridge_dir, "chats", f"{clean}.json")
+    if not os.path.isfile(chat_json):
+        return ""
+    try:
+        import json
+        with open(chat_json, "r", encoding="utf-8") as f:
+            obj = json.load(f)
+        if isinstance(obj, dict):
+            cand = str(obj.get("notify_email") or obj.get("email") or "").strip()
+            if cand and EMAIL_RE.fullmatch(cand):
+                return cand
+    except Exception:
+        pass
+    return ""
 
 
 def load_credentials(env_path: str) -> tuple[str, str, str] | None:
@@ -151,6 +174,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="Optional chat routing slug ([a-zA-Z0-9_-]+) appended as [<tag>:<slug>] if --tag has no ':'",
     )
     parser.add_argument("--subject-suffix", default="", help="Text appended after [<tag>]")
+    parser.add_argument("--to", default="", help="Explicit recipient email override (precedence over chats/<slug>.json and .env)")
     body_group = parser.add_mutually_exclusive_group()
     body_group.add_argument("--body", default=None, help="Message body text")
     body_group.add_argument("--body-file", default=None, help="Path to file containing message body")
@@ -188,7 +212,13 @@ def main(argv: list[str] | None = None) -> int:
             print(f"[gmail_push] DRY RUN (unconfigured): Subject={subject!r}, BodyBytes={len(body.encode('utf-8'))}")
         return 1 if args.strict else 0
 
-    address, app_password, to_address = creds
+    address, app_password, default_to = creds
+    explicit_to = (getattr(args, "to", "") or "").strip()
+    if explicit_to and EMAIL_RE.fullmatch(explicit_to):
+        to_address = explicit_to
+    else:
+        chat_slug = args.chat or (args.tag.split(":", 1)[1] if ":" in args.tag else "")
+        to_address = resolve_chat_notify_email(chat_slug, args.env_file) or default_to
     if args.dry_run:
         print(f"[gmail_push] DRY RUN")
         print(f"From: {address}")

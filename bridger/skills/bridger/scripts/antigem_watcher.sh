@@ -38,6 +38,7 @@ _load_env_defaults() {
       CHATS_SYNC_EVERY)     if [[ -z "${CHATS_SYNC_EVERY:-}" ]]; then CHATS_SYNC_EVERY="$val"; fi ;;
       EMAIL_FORMAT)         if [[ -z "${EMAIL_FORMAT:-}" ]]; then EMAIL_FORMAT="${val,,}"; fi ;;
       OUTBOX_ARCHIVE_HOURS) if [[ -z "${OUTBOX_ARCHIVE_HOURS:-}" ]]; then OUTBOX_ARCHIVE_HOURS="$val"; fi ;;
+      KEEP_JARVIS_UI_CHAT)  if [[ -z "${KEEP_JARVIS_UI_CHAT:-}" ]]; then KEEP_JARVIS_UI_CHAT="$val"; fi ;;
     esac
   done < "$env_path"
 }
@@ -77,6 +78,7 @@ if ! [[ "$OUTBOX_ARCHIVE_HOURS" =~ ^[1-9][0-9]*$ ]]; then
 fi
 CHATS_SYNC_EVERY="${CHATS_SYNC_EVERY:-6}"
 SHOW_IN_UI="1"
+export KEEP_JARVIS_UI_CHAT="${KEEP_JARVIS_UI_CHAT:-0}"
 JARVIS_RUNNER="${JARVIS_RUNNER:-$LOCAL_DIR/jarvis_runner.py}"
 DIRECT_MCP_RUNNER="${DIRECT_MCP_RUNNER:-$LOCAL_DIR/direct_mcp_runner.py}"
 BRIDGER_HARNESS="${BRIDGER_HARNESS:-$LOCAL_DIR/bridger_harness.py}"

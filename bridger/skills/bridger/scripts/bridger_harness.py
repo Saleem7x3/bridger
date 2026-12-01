@@ -283,11 +283,8 @@ def load_hooks(bridger_dir: Path) -> dict[str, str]:
 
 def build_cli_prompt(body: str, exec_dir: Path, phase: str, swarm: bool = False) -> str:
     header_parts = [
-        "[Bridger Harness Context]",
-        f"- Workspace: {exec_dir}",
-        f"- Phase: {phase.upper()}",
-        "- Reference `.bridger/repo_map.md`, `.bridger/state.json`, and `.bridger/decisions.md` before editing.",
-        "- AUTONOMOUS SUBAGENT CONTRACT: Run all needed inspection, edits, retries, and verification commands inside your own session. Return a concise final summary of commands executed, files changed, and final outcome (no verbose thinking dumps).",
+        f"[Bridger] Workspace: {exec_dir} | Phase: {phase.upper()} (check .bridger/repo_map.md)",
+        "Execute end-to-end autonomously; finish with concise commands run, files changed, and outcome (no thinking dumps).",
     ]
     if swarm:
         header_parts.append(
