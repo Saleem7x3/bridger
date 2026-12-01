@@ -46,7 +46,7 @@ CHAT_SLUG_RE = re.compile(r"^[a-zA-Z0-9_-]+$")
 TASK_HEADER_LIMIT = 15
 
 HEADER_PATTERNS = {
-    "mode": re.compile(r"^#\s*MODE:\s*(bash|mcp|agent)\s*$", re.IGNORECASE),
+    "mode": re.compile(r"^#\s*MODE:\s*(bash|mcp|agent|harness)\s*$", re.IGNORECASE),
     "agent": re.compile(r"^#\s*AGENT:\s*(agy|claude|codex|opencode)\s*$", re.IGNORECASE),
     "reply": re.compile(r"^#\s*REPLY:\s*(drive|email|both)\s*$", re.IGNORECASE),
     "project": re.compile(r"^#\s*PROJECT:\s*(.+)$"),
@@ -525,9 +525,18 @@ class BridgerBackend:
         gmail_to = (env.get("GMAIL_TO_ADDRESS") or gmail_addr).strip()
         gmail_ok = bool(gmail_addr and gmail_pass)
         alert_on_error = (env.get("ALERT_ON_ERROR") or os.environ.get("ALERT_ON_ERROR") or "1").strip() == "1"
+        email_format = (env.get("EMAIL_FORMAT") or os.environ.get("EMAIL_FORMAT") or "minimal").strip().lower()
+        if email_format not in ("minimal", "verbose"):
+            email_format = "minimal"
+        try:
+            archive_hours = int(env.get("OUTBOX_ARCHIVE_HOURS") or os.environ.get("OUTBOX_ARCHIVE_HOURS") or 24)
+        except ValueError:
+            archive_hours = 24
         return {
             "reply_mode": reply_mode,
             "alert_on_error": alert_on_error,
+            "email_format": email_format,
+            "outbox_archive_hours": archive_hours,
             "agent_bin": agent_bin,
             "poll_interval": int(env.get("POLL_INTERVAL") or os.environ.get("POLL_INTERVAL") or 10),
             "max_workers": int(env.get("MAX_WORKERS") or os.environ.get("MAX_WORKERS") or 3),
@@ -931,12 +940,29 @@ class BridgerBackend:
             recent_progress = bridger_harness.read_recent_progress(bridger_dir, limit=15)
             checkpoints = bridger_harness.list_checkpoints(target_dir, limit=15)
 
+        board_obj: dict = {}
+        if (bridger_dir / "BOARD.json").is_file():
+            try:
+                raw_b = json.loads((bridger_dir / "BOARD.json").read_text(encoding="utf-8", errors="replace"))
+                if isinstance(raw_b, dict):
+                    board_obj = raw_b
+            except (OSError, ValueError):
+                board_obj = {}
+
+        harness_projects: list[str] = []
+        if self.projects_root.is_dir():
+            for p in sorted(self.projects_root.iterdir()):
+                if p.is_dir() and not p.name.startswith(".") and (p / ".bridger").is_dir():
+                    harness_projects.append(p.name)
+
         return {
             "ok": True,
             "project": project or target_dir.name,
             "workdir": str(target_dir),
             "initialized": bridger_dir.is_dir(),
             "repo_map_exists": (bridger_dir / "repo_map.md").is_file(),
+            "board": board_obj,
+            "projects": harness_projects,
             "state": state_obj,
             "recent_progress": recent_progress,
             "checkpoints": checkpoints,
@@ -1180,7 +1206,7 @@ class BridgerBackend:
         limit: int = 120,
         fresh: bool = False,
     ) -> dict:
-        tasks = [t for t in self._scan_tasks() if t["mode"] in ("bash", "mcp")]
+        tasks = [t for t in self._scan_tasks() if t["mode"] in ("bash", "mcp", "harness")]
         seen_names = {t["filename"] for t in tasks}
 
         notes_ok, note_entries = self._get_harness_note_entries(fresh=fresh)
@@ -1197,7 +1223,7 @@ class BridgerBackend:
 
         filtered: list[dict] = []
         for item in tasks:
-            if mode_f in ("bash", "mcp") and item.get("mode") != mode_f:
+            if mode_f in ("bash", "mcp", "harness") and item.get("mode") != mode_f:
                 continue
             if status_f in ("running", "queued", "ok", "error") and item.get("status") != status_f:
                 continue
@@ -1934,7 +1960,7 @@ def make_handler(backend: BridgerBackend) -> type[BaseHTTPRequestHandler]:
                         {
                             "ok": True,
                             "service": "bridger_ui_server",
-                            "version": "1.0.0",
+                            "version": "2.1.0",
                             "pid": os.getpid(),
                             "time_utc": _utc_iso(),
                         },
