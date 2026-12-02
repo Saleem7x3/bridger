@@ -2077,7 +2077,7 @@ def make_handler(backend: BridgerBackend) -> type[BaseHTTPRequestHandler]:
                         {
                             "ok": True,
                             "service": "bridger_ui_server",
-                            "version": "2.4.0",
+                            "version": "2.5.0",
                             "pid": os.getpid(),
                             "time_utc": _utc_iso(),
                         },
@@ -2119,6 +2119,28 @@ def make_handler(backend: BridgerBackend) -> type[BaseHTTPRequestHandler]:
                     thread_id = urllib.parse.unquote(path[len("/api/agent-chats/") :])
                     code, data = backend.get_agent_chat_detail(thread_id, fresh=fresh)
                     self._send_json(code, data)
+                    return
+
+                if path.startswith("/api/task-log/"):
+                    conv_id = urllib.parse.unquote(path[len("/api/task-log/") :]).strip("/")
+                    if not conv_id or "/" in conv_id or "\\" in conv_id or ".." in conv_id:
+                        self._send_json(400, {"ok": False, "error": "Invalid conversation id"})
+                        return
+                    tail_n = max(10, min(500, int(qs.get("tail", ["80"])[0] or 80)))
+                    brain_root = Path(os.path.expanduser(os.environ.get("ANTIGEM_BRAIN_ROOT", "~/.gemini/antigravity-cli/brain")))
+                    tasks_dir = brain_root / conv_id / ".system_generated" / "tasks"
+                    if not tasks_dir.is_dir():
+                        self._send_json(200, {"ok": True, "conv_id": conv_id, "active": False, "task_file": "", "lines": []})
+                        return
+                    logs = sorted(tasks_dir.glob("*.log"), key=lambda f: f.stat().st_mtime, reverse=True)
+                    if not logs:
+                        self._send_json(200, {"ok": True, "conv_id": conv_id, "active": False, "task_file": "", "lines": []})
+                        return
+                    latest = logs[0]
+                    raw_lines = latest.read_text(encoding="utf-8", errors="replace").splitlines()
+                    tail_lines = raw_lines[-tail_n:]
+                    is_active = (time.time() - latest.stat().st_mtime) <= 15.0 and not any("Command exited with code" in ln for ln in tail_lines[-10:])
+                    self._send_json(200, {"ok": True, "conv_id": conv_id, "active": is_active, "task_file": latest.name, "lines": tail_lines})
                     return
 
                 self._send_json(404, {"ok": False, "error": f"Not found: {path}"})

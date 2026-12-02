@@ -1,21 +1,24 @@
 #!/usr/bin/env python3
 """
-Bridger v2.2 Execution Ledger & Thinking Stripper.
+Bridger v2.5 Execution Ledger & Thinking Stripper.
 
-Compresses raw local agent/CLI output (agy, claude, codex, opencode, harness)
-by stripping <thinking>/<thought>/<reasoning> blocks, ANSI escape codes, and
-progress spinner noise, returning only:
-  1. Executed commands / tool calls
+Compresses raw local agent/CLI/AntiGem output (agy, claude, codex, opencode, harness)
+by stripping <thinking>/<thought>/<reasoning> blocks, AntiGem HTML thought comments
+and <details> thinking blocks, <antigem-expansion> system blocks, ANSI escape codes,
+carriage-return progress-bar spam, and duplicate background task dumps, returning only:
+  1. Executed commands / tool calls (including structured AntiGem tool calls & exit codes)
   2. Files changed
   3. Verification gate status
-  4. Clean final output (sans thinking)
+  4. Clean final output (sans thinking & tool dump noise)
 
-Full unfiltered logs are archived locally under ~/.antigem_bridge/logs/raw/.
+Full unfiltered logs (plus any recovered truncated AntiGem step/task logs) are archived
+locally under ~/.antigem_bridge/logs/raw/.
 """
 
 from __future__ import annotations
 
 import argparse
+import html
 import json
 import re
 import sys
@@ -31,10 +34,45 @@ THINKING_PAIR_PATTERNS = (
     re.compile(r"<thought\b[^>]*>.*?</thought>", re.IGNORECASE | re.DOTALL),
     re.compile(r"<reasoning\b[^>]*>.*?</reasoning>", re.IGNORECASE | re.DOTALL),
     re.compile(r"\[thinking\].*?\[/thinking\]", re.IGNORECASE | re.DOTALL),
+    # AntiGem export formats: HTML comment thoughts, <details> Thinking Process, and <antigem-expansion>
+    re.compile(r"<!--\s*thought(?::[^\s>]*)?\s*-->.*?<!--\s*/thought\s*-->", re.IGNORECASE | re.DOTALL),
+    re.compile(
+        r"<details>\s*<summary>[^<]*?(?:💭|Thinking\s+Process).*?</summary>.*?</details>",
+        re.IGNORECASE | re.DOTALL,
+    ),
+    re.compile(r"<antigem-expansion\b[^>]*>.*?</antigem-expansion>", re.IGNORECASE | re.DOTALL),
 )
 
 UNCLOSED_THINKING_RE = re.compile(
-    r"<(?:thinking|thought|reasoning)\b[^>]*>|\[thinking\]", re.IGNORECASE
+    r"<(?:thinking|thought|reasoning)\b[^>]*>|\[thinking\]|<!--\s*thought(?::[^\s>]*)?\s*-->",
+    re.IGNORECASE,
+)
+
+# AntiGem structured tool-call details blocks:
+# <details><summary>🔧 <b>run_command</b>: <code>...</code> (exit 0)</summary>...</details>
+ANTIGEM_TOOL_DETAILS_RE = re.compile(
+    r"<details>\s*<summary>\s*(?:🔧\s*)?<b>([^<]+)</b>\s*:\s*<code>(.*?)</code>\s*(\(exit\s+-?\d+\))?\s*</summary>.*?</details>",
+    re.IGNORECASE | re.DOTALL,
+)
+
+ANTIGEM_COMMENT_MARKER_RE = re.compile(
+    r"<!--\s*tool_call:[^\s>]+\s*-->",
+    re.IGNORECASE,
+)
+
+TASK_ENDED_MARKER_RE = re.compile(
+    r"\n*──\s*Result when the task ended\s*──\n*",
+    re.IGNORECASE,
+)
+
+FILE_URI_RE = re.compile(
+    r"file://(/[^\s\)\"'>]+(?:\.txt|\.log))",
+    re.IGNORECASE,
+)
+
+PROGRESS_LINE_RE = re.compile(
+    r"^(?:remote:\s*)?(?:Counting objects|Compressing objects|Receiving objects|Resolving deltas|Updating files|Unpacking objects)\s*:\s*\d+%",
+    re.IGNORECASE,
 )
 
 COMMAND_PATTERNS = (
@@ -62,23 +100,90 @@ NOISE_LINE_PREFIXES = (
 
 
 def strip_ansi(text: str) -> str:
-    """Remove ANSI escape sequences and collapse CR spinner overwrites."""
+    """Remove ANSI escape sequences, collapse CR overwrites, and deduplicate progress spam."""
     if not text:
         return ""
     cleaned = ANSI_ESCAPE_RE.sub("", text)
     out_lines: list[str] = []
+    last_progress_prefix = ""
     for raw_line in cleaned.splitlines():
         if "\r" in raw_line:
             parts = [p for p in raw_line.split("\r") if p.strip()]
             raw_line = parts[-1] if parts else ""
         if SPINNER_ONLY_RE.match(raw_line):
             continue
+        m_prog = PROGRESS_LINE_RE.match(raw_line.strip())
+        if m_prog:
+            prefix = m_prog.group(0).split(":", 1)[0].strip().lower()
+            if prefix == last_progress_prefix and out_lines:
+                out_lines[-1] = raw_line
+            else:
+                out_lines.append(raw_line)
+                last_progress_prefix = prefix
+            continue
+        last_progress_prefix = ""
         out_lines.append(raw_line)
     return "\n".join(out_lines)
 
 
+def deduplicate_task_ended_blocks(text: str) -> str:
+    """Remove duplicated output repeated after AntiGem's '── Result when the task ended ──'."""
+    if not text or "Result when the task ended" not in text:
+        return text
+    parts = TASK_ENDED_MARKER_RE.split(text)
+    if len(parts) <= 1:
+        return text
+    kept = [parts[0]]
+    for part in parts[1:]:
+        p_norm = part.strip()
+        prev_norm = kept[-1].strip()
+        # Drop if the post-task block duplicates a substantial suffix/substring of the preceding block
+        if p_norm and prev_norm and (p_norm in prev_norm or prev_norm[-min(len(prev_norm), 400):] in p_norm):
+            continue
+        kept.append(part)
+    return "\n".join(kept)
+
+
+def extract_antigem_tool_calls(text: str) -> tuple[list[str], str]:
+    """Extract structured AntiGem <details><summary>🔧 tool calls and strip verbose tool dumps."""
+    if not text:
+        return [], ""
+    found: list[str] = []
+    seen: set[str] = set()
+
+    def _collect(match: re.Match[str]) -> str:
+        tool_name = html.unescape(match.group(1).strip())
+        code_arg = " ".join(html.unescape(match.group(2).strip()).split())[:150]
+        exit_part = f" {match.group(3).strip()}" if match.group(3) else ""
+        entry = f"{tool_name}: {code_arg}{exit_part}" if code_arg else f"{tool_name}{exit_part}"
+        if entry not in seen:
+            seen.add(entry)
+            found.append(entry)
+        return "\n"
+
+    stripped = ANTIGEM_TOOL_DETAILS_RE.sub(_collect, text)
+    stripped = ANTIGEM_COMMENT_MARKER_RE.sub("", stripped)
+    return found, stripped
+
+
+def extract_file_uri_pointers(text: str, max_files: int = 8) -> list[Path]:
+    """Find unique local file:// step/task log pointers emitted by AntiGem on truncated outputs."""
+    if not text:
+        return []
+    paths: list[Path] = []
+    seen: set[str] = set()
+    for match in FILE_URI_RE.finditer(text):
+        raw_path = match.group(1).rstrip(".,;:")
+        if raw_path not in seen:
+            seen.add(raw_path)
+            paths.append(Path(raw_path))
+        if len(paths) >= max_files:
+            break
+    return paths
+
+
 def strip_thinking(text: str) -> tuple[str, bool]:
-    """Strip <thinking>/<thought>/<reasoning> blocks safely.
+    """Strip <thinking>/<thought>/<reasoning>, AntiGem HTML thoughts, and expansion blocks safely.
 
     Returns (cleaned_text, truncated_thinking_flag).
     If an opening thinking tag has no closing tag, preserves any clear post-answer
@@ -144,13 +249,28 @@ def archive_raw_log(
     raw_text: str,
     task_name: str,
     raw_logs_dir: Path,
+    recover_file_uris: bool = True,
+    max_recovered_bytes: int = 250_000,
 ) -> Path:
-    """Persist full unfiltered output locally so it never bloats cloud context."""
+    """Persist full unfiltered output locally (plus any existing AntiGem truncated step logs)."""
     raw_logs_dir.mkdir(parents=True, exist_ok=True)
     stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
     safe_stem = re.sub(r"[^a-zA-Z0-9._-]+", "_", Path(task_name).stem)[:50] or "task"
     target = raw_logs_dir / f"{stamp}_{safe_stem}.log"
-    target.write_text(raw_text, encoding="utf-8", errors="replace")
+
+    sections = [raw_text]
+    if recover_file_uris and raw_text:
+        for uri_path in extract_file_uri_pointers(raw_text):
+            try:
+                if uri_path.is_file():
+                    data = uri_path.read_text(encoding="utf-8", errors="replace")
+                    if len(data) > max_recovered_bytes:
+                        data = data[:max_recovered_bytes] + "\n... [recovered log capped] ...\n"
+                    sections.append(f"\n\n=== RECOVERED ANTIGEM LOG: {uri_path} ===\n{data}")
+            except OSError:
+                continue
+
+    target.write_text("".join(sections), encoding="utf-8", errors="replace")
     return target
 
 
@@ -168,18 +288,27 @@ def build_execution_ledger(
     swarm: bool = False,
     max_final_chars: int = 3500,
 ) -> dict:
-    """Build a low-token Execution Ledger from raw agent/harness output."""
+    """Build a low-token Execution Ledger from raw agent/harness/AntiGem output."""
     no_ansi = strip_ansi(raw_output or "")
     cleaned, truncated_thinking = strip_thinking(no_ansi)
-    commands = extract_commands_and_tools(cleaned)
+    antigem_tools, cleaned = extract_antigem_tool_calls(cleaned)
+    cleaned = deduplicate_task_ended_blocks(cleaned)
+    inline_commands = extract_commands_and_tools(cleaned)
 
-    # Remove noisy runner status lines from final output
+    commands: list[str] = []
+    seen_cmds: set[str] = set()
+    for item in (*antigem_tools, *inline_commands):
+        if item and item not in seen_cmds:
+            seen_cmds.add(item)
+            commands.append(item)
+
+    # Remove noisy runner status lines and collapse blank lines from final output
     final_lines = [
         ln
         for ln in cleaned.splitlines()
         if not any(ln.strip().startswith(pref) for pref in NOISE_LINE_PREFIXES)
     ]
-    final_output = "\n".join(final_lines).strip()
+    final_output = re.sub(r"\n{3,}", "\n\n", "\n".join(final_lines)).strip()
     if len(final_output) > max_final_chars:
         final_output = (
             "... [truncated; full raw log archived locally] ...\n"

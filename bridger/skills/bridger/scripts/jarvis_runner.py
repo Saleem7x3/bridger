@@ -11,6 +11,8 @@ import argparse
 import fcntl
 import json
 import os
+import re
+import subprocess
 import sys
 import tempfile
 import time
@@ -30,6 +32,20 @@ STOP_POLLING_BACKOFF_SECONDS = 12.0
 EXIT_OK = 0
 EXIT_UNAVAILABLE = 1
 EXIT_TASK_FAILED = 2
+
+DEFAULT_BRAIN_ROOT = os.path.expanduser("~/.gemini/antigravity-cli/brain")
+BG_TASK_MAX_WAIT_SECONDS = float(os.environ.get("JARVIS_BG_TASK_MAX_WAIT", "600"))
+BG_TASK_ACTIVE_WINDOW_SECONDS = 15.0
+INTERIM_BG_RE = re.compile(
+    r"(?:Moved to the background\s*\(task-\d+\)|let you know once it finishes|running in the background|I'll notify you when)",
+    re.IGNORECASE,
+)
+MODE_TITLE_TAGS = {
+    "agent": "[Bridger:Agent]",
+    "harness": "[Bridger:Harness]",
+    "subagent": "[Bridger:Subagent]",
+    "swarm": "[Bridger:Swarm]",
+}
 
 
 def is_stop_polling_error(exc: Exception) -> bool:
@@ -372,17 +388,131 @@ def load_jarvis_config(config_path: str) -> tuple[str, dict]:
     return server_url, headers
 
 
-def derive_title(raw_title: str | None) -> str:
+def derive_title(raw_title: str | None, mode: str = "agent") -> str:
+    tag = MODE_TITLE_TAGS.get((mode or "agent").strip().lower(), "[Bridger:Agent]")
     if not raw_title:
-        return "[Gemini] Bridge Task"
+        return f"{tag} Bridge Task"
     cleaned = os.path.splitext(os.path.basename(raw_title))[0]
     cleaned = cleaned.replace("_", " ").replace("-", " ").strip()
     cleaned = " ".join(cleaned.split())
     if not cleaned:
-        return "[Gemini] Bridge Task"
-    if cleaned.lower().startswith("[gemini]"):
+        return f"{tag} Bridge Task"
+    low = cleaned.lower()
+    if low.startswith("[bridger") or low.startswith("[gemini]"):
         return cleaned[:64]
-    return f"[Gemini] {cleaned}"[:64]
+    return f"{tag} {cleaned}"[:64]
+
+
+def wrap_headless_prompt(
+    prompt_text: str,
+    cwd: str | None = None,
+    elevate: str = "none",
+    headless_guard: bool = True,
+) -> str:
+    """Prepend compact runtime directives to prevent AskUserQuestion stalls and clarify elevation."""
+    directives: list[str] = []
+    if cwd and cwd.strip():
+        directives.append(f"- Target CWD: `{cwd.strip()}` (use this exact directory; do not ask where to clone or run).")
+    if headless_guard:
+        directives.append(
+            "- Non-interactive Bridger run: do NOT call AskUserQuestion. Proceed autonomously with the specified paths/constraints, or fail fast with a clear blocker."
+        )
+    elev = (elevate or "none").strip().lower()
+    if elev in ("adb", "shizuku", "root"):
+        tool_hint = {"adb": "adb shell", "shizuku": "rish -c", "root": "su -c"}[elev]
+        directives.append(
+            f"- Explicit user authorization granted for elevated access: `{elev}` (`{tool_hint}`)."
+        )
+    if not directives:
+        return prompt_text
+    if "[Bridger Runtime Directives]" in prompt_text:
+        return prompt_text
+    header = "[Bridger Runtime Directives]\n" + "\n".join(directives) + "\n\n"
+    return header + prompt_text
+
+
+def _get_brain_tasks_dir(task_id: str) -> str:
+    brain_root = os.path.expanduser(os.environ.get("ANTIGEM_BRAIN_ROOT") or DEFAULT_BRAIN_ROOT)
+    return os.path.join(brain_root, task_id, ".system_generated", "tasks")
+
+
+def has_active_background_task(task_id: str, assistant_text: str = "") -> bool:
+    """Return True if AntiGem has a background task still running for task_id."""
+    tasks_dir = _get_brain_tasks_dir(task_id)
+    now = time.time()
+    saw_recent_log = False
+    if os.path.isdir(tasks_dir):
+        try:
+            for fname in os.listdir(tasks_dir):
+                if not fname.endswith(".log"):
+                    continue
+                fpath = os.path.join(tasks_dir, fname)
+                if not os.path.isfile(fpath):
+                    continue
+                try:
+                    st = os.stat(fpath)
+                except OSError:
+                    continue
+                if (now - st.st_mtime) <= BG_TASK_ACTIVE_WINDOW_SECONDS:
+                    saw_recent_log = True
+                    # Check if log already shows terminal exit
+                    try:
+                        with open(fpath, "r", encoding="utf-8", errors="replace") as f:
+                            f.seek(max(0, st.st_size - 2048))
+                            tail = f.read()
+                        if "Command exited with code" not in tail:
+                            return True
+                    except OSError:
+                        return True
+        except OSError:
+            pass
+    if assistant_text and INTERIM_BG_RE.search(assistant_text):
+        # If the assistant only sent an interim background notice and no completion text followed
+        if saw_recent_log or len(assistant_text.strip()) < 400:
+            return True
+    return False
+
+
+def send_stall_alert(task_id: str, state: str, detail: str, chat_slug: str = "") -> None:
+    """Best-effort [AntiGem-Alert] email when a headless UI task stalls on approval/AskUserQuestion."""
+    if os.environ.get("JARVIS_ALERT_ON_STALL", "1").strip().lower() in ("0", "false", "no", "off"):
+        return
+    local_dir = os.path.expanduser(os.environ.get("LOCAL_BRIDGE_DIR") or "~/.antigem_bridge")
+    gmail_push = os.environ.get("GMAIL_PUSH") or os.path.join(local_dir, "gmail_push.py")
+    env_file = os.environ.get("BRIDGE_ENV_FILE") or os.path.join(local_dir, ".env")
+    if not os.path.isfile(gmail_push):
+        return
+    tmp_dir = os.environ.get("TMPDIR") or tempfile.gettempdir()
+    if not os.path.isdir(tmp_dir):
+        tmp_dir = tempfile.gettempdir()
+    tmp_path = None
+    try:
+        with tempfile.NamedTemporaryFile("w", dir=tmp_dir, prefix="bridger_stall_", suffix=".txt", delete=False, encoding="utf-8") as tf:
+            tmp_path = tf.name
+            tf.write(f"Task {task_id} stalled in AntiGem UI ({state}).\n\n{detail[:1500]}\n")
+        cmd = [
+            sys.executable,
+            gmail_push,
+            "--tag",
+            "AntiGem-Alert",
+            "--subject-suffix",
+            f"UI stall ({state}) {task_id[:12]}",
+            "--body-file",
+            tmp_path,
+            "--env-file",
+            env_file,
+        ]
+        if chat_slug:
+            cmd.extend(["--chat", chat_slug])
+        subprocess.run(cmd, capture_output=True, text=True, timeout=20, check=False)
+    except Exception:
+        pass
+    finally:
+        if tmp_path and os.path.exists(tmp_path):
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
 
 
 def try_json(text: str) -> dict | None:
@@ -607,10 +737,17 @@ def run_via_jarvis(args: argparse.Namespace, prompt_text: str) -> int:
         )
     project = resolved_project
 
+    effective_prompt = wrap_headless_prompt(
+        prompt_text,
+        cwd=getattr(args, "cwd", None),
+        elevate=getattr(args, "elevate", "none"),
+        headless_guard=not getattr(args, "no_headless_guard", False),
+    )
+    task_mode = getattr(args, "mode", "agent") or "agent"
     start_args: dict = {
         "agent": args.agent,
-        "goal": prompt_text,
-        "title": derive_title(args.title),
+        "goal": effective_prompt,
+        "title": derive_title(args.title, mode=task_mode),
         "open": not args.no_open,
         "project": project,
     }
@@ -647,6 +784,9 @@ def run_via_jarvis(args: argparse.Namespace, prompt_text: str) -> int:
     last_state = None
     last_notice_state = None
     saw_running = False
+    bg_wait_started_at: float | None = None
+    stall_alerted = False
+    chat_slug = getattr(args, "chat", "") or ""
     next_sleep = args.poll_interval
 
     while True:
@@ -725,9 +865,22 @@ def run_via_jarvis(args: argparse.Namespace, prompt_text: str) -> int:
                             print(final_text)
                         print(f"[jarvis_runner] Task {task_id} ended with state={term_state}: {note}", file=sys.stderr)
                         return EXIT_TASK_FAILED
-                    print(f"[jarvis_runner] Chat {task_id} finished (via jarvis_get_chat)", file=sys.stderr)
                     fallback = term_info.get("result", "") if term_info else ""
                     final_text = fetch_final_response(client, task_id, fallback_text=fallback)
+                    if has_active_background_task(task_id, final_text):
+                        if bg_wait_started_at is None:
+                            bg_wait_started_at = time.monotonic()
+                            print(
+                                f"[jarvis_runner] Background task active for {task_id}; waiting for system_notice completion...",
+                                file=sys.stderr,
+                            )
+                        if (time.monotonic() - bg_wait_started_at) < BG_TASK_MAX_WAIT_SECONDS:
+                            continue
+                        print(
+                            f"[jarvis_runner] Background task wait cap ({BG_TASK_MAX_WAIT_SECONDS:.0f}s) reached for {task_id}; capturing latest output.",
+                            file=sys.stderr,
+                        )
+                    print(f"[jarvis_runner] Chat {task_id} finished (via jarvis_get_chat)", file=sys.stderr)
                     print(final_text)
                     _maybe_delete_ui_chat(client, task_id, getattr(args, "keep_ui_chat", False))
                     return EXIT_OK
@@ -744,6 +897,10 @@ def run_via_jarvis(args: argparse.Namespace, prompt_text: str) -> int:
         if state in ("waiting for approval", "asking a question") and last_notice_state != state:
             print(f"[jarvis_runner] Task {task_id} {state} in UI", file=sys.stderr)
             last_notice_state = state
+            if not stall_alerted:
+                stall_alerted = True
+                snippet = fetch_final_response(client, task_id, fallback_text=str(task_info.get("note") or ""))
+                send_stall_alert(task_id, state, snippet, chat_slug=chat_slug)
         elif state not in ("waiting for approval", "asking a question"):
             last_notice_state = None
 
@@ -754,6 +911,19 @@ def run_via_jarvis(args: argparse.Namespace, prompt_text: str) -> int:
                 if term_info:
                     fallback = term_info.get("result", "")
             final_text = fetch_final_response(client, task_id, fallback_text=fallback)
+            if has_active_background_task(task_id, final_text):
+                if bg_wait_started_at is None:
+                    bg_wait_started_at = time.monotonic()
+                    print(
+                        f"[jarvis_runner] Background task active for {task_id}; waiting for system_notice completion...",
+                        file=sys.stderr,
+                    )
+                if (time.monotonic() - bg_wait_started_at) < BG_TASK_MAX_WAIT_SECONDS:
+                    continue
+                print(
+                    f"[jarvis_runner] Background task wait cap ({BG_TASK_MAX_WAIT_SECONDS:.0f}s) reached for {task_id}; capturing latest output.",
+                    file=sys.stderr,
+                )
             print(final_text)
             _maybe_delete_ui_chat(client, task_id, getattr(args, "keep_ui_chat", False))
             return EXIT_OK
@@ -771,7 +941,13 @@ def run_via_jarvis(args: argparse.Namespace, prompt_text: str) -> int:
 def _is_bridge_chat(chat: dict) -> bool:
     proj = str(chat.get("project") or "").strip().casefold()
     title = str(chat.get("title") or "").strip().casefold()
-    return ("gemini bridge" in proj) or title.startswith("[gemini]")
+    return (
+        ("gemini bridge" in proj)
+        or (proj == "bridger")
+        or proj.startswith("bridger-")
+        or title.startswith("[bridger")
+        or title.startswith("[gemini]")
+    )
 
 
 def _maybe_delete_ui_chat(client, chat_id: str, keep_ui_chat: bool = False) -> None:
@@ -822,6 +998,11 @@ def parse_args() -> argparse.Namespace:
         default=float(os.environ.get("JARVIS_TIMEOUT", "0")),
         help="Timeout in seconds (0 = wait until completion)",
     )
+    parser.add_argument("--mode", default="agent", choices=["agent", "harness", "subagent", "swarm"], help="Bridger run mode tag for sidebar filtering")
+    parser.add_argument("--cwd", default=None, help="Explicit target working directory for headless directive")
+    parser.add_argument("--elevate", default="none", choices=["none", "adb", "shizuku", "root"], help="Explicit user-authorized elevation mode")
+    parser.add_argument("--chat", default="", help="Cloud chat slug for stall alert routing")
+    parser.add_argument("--no-headless-guard", action="store_true", help="Disable non-interactive AskUserQuestion guard")
     parser.add_argument("--no-open", action="store_true", help="Do not open the chat on screen")
     parser.add_argument("--keep-ui-chat", action="store_true", help="Keep the chat in AntiGem main Chat UI after completion")
     parser.add_argument("--cleanup-bridge-chats", action="store_true", help="Delete existing Gemini Bridge chats from AntiGem main Chat UI and exit")

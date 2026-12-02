@@ -213,6 +213,10 @@ def compute_error_hash(error_block: str) -> str:
     # Normalize volatile timestamps, hex addresses, tmp paths, and line numbers
     norm = re.sub(r"\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}[^\s]*", "<TS>", error_block)
     norm = re.sub(r"0x[0-9a-fA-F]+", "<HEX>", norm)
+    norm = re.sub(r"/data/user/\d+/[^\s:\"']+/tmp/[^\s:\"']+", "<TMP>", norm)
+    tmpdir_env = os.environ.get("TMPDIR", "").strip().rstrip("/")
+    if tmpdir_env:
+        norm = re.sub(re.escape(tmpdir_env) + r"/[^\s:\"']+", "<TMP>", norm)
     norm = re.sub(r"/tmp/[^\s:\"']+", "<TMP>", norm)
     norm = re.sub(r"slot_[A-Za-z0-9]+", "<SLOT>", norm)
     norm = re.sub(r"\bpid\s*=?\s*\d+\b", "pid=<PID>", norm, flags=re.IGNORECASE)
@@ -281,11 +285,24 @@ def load_hooks(bridger_dir: Path) -> dict[str, str]:
     return {}
 
 
-def build_cli_prompt(body: str, exec_dir: Path, phase: str, swarm: bool = False) -> str:
+def build_cli_prompt(
+    body: str,
+    exec_dir: Path,
+    phase: str,
+    swarm: bool = False,
+    elevate: str = "none",
+) -> str:
     header_parts = [
         f"[Bridger] Workspace: {exec_dir} | Phase: {phase.upper()} (check .bridger/repo_map.md)",
         "Execute end-to-end autonomously; finish with concise commands run, files changed, and outcome (no thinking dumps).",
+        "- Non-interactive Bridger run: do NOT call AskUserQuestion. Use the workspace path above or fail fast with a clear blocker.",
     ]
+    elev = (elevate or "none").strip().lower()
+    if elev in ("adb", "shizuku", "root"):
+        header_parts.append(f"- Explicit user authorization granted for elevated access: `{elev}`.")
+    if (exec_dir / "package.json").is_file():
+        pm = "npm" if (exec_dir / "package-lock.json").is_file() else "pnpm"
+        header_parts.append(f"- Node package manager for this repo: `{pm}`.")
     if swarm:
         header_parts.append(
             "- SWARM MODE ENABLED: Decompose independent sub-tasks and spawn parallel internal subagents/workers inside this isolated workspace, then verify and synthesize their combined result."
@@ -330,6 +347,10 @@ def run_cli_agent(
     task_name: str,
     project_name: str,
     jarvis_runner: str,
+    *,
+    swarm: bool = False,
+    elevate: str = "none",
+    chat_slug: str = "",
 ) -> tuple[int, str]:
     if agent == "claude":
         cmd = ["claude", "-p", prompt_text]
@@ -345,7 +366,7 @@ def run_cli_agent(
             pfile = tf.name
         try:
             proc = subprocess.run(
-                [sys.executable, jarvis_runner, "--agent", "agy", "--title", task_name, "--project", project_name, "--prompt-file", pfile],
+                [sys.executable, jarvis_runner, "--agent", "agy", "--mode", ("swarm" if swarm else "harness"), "--title", task_name, "--project", project_name, "--cwd", str(exec_dir), "--elevate", elevate, "--chat", chat_slug, "--prompt-file", pfile],
                 cwd=str(exec_dir),
                 capture_output=True,
                 text=True,
@@ -426,9 +447,19 @@ def cmd_run(args: argparse.Namespace) -> int:
     if agent == "none":
         main_rc, main_out = run_shell(body, exec_dir)
     else:
-        wrapped_prompt = build_cli_prompt(body, exec_dir, phase, swarm=swarm)
+        elevate = getattr(args, "elevate", "none") or "none"
+        chat_slug = getattr(args, "chat", "") or ""
+        wrapped_prompt = build_cli_prompt(body, exec_dir, phase, swarm=swarm, elevate=elevate)
         main_rc, main_out = run_cli_agent(
-            agent, wrapped_prompt, exec_dir, args.task, project_name, args.jarvis_runner
+            agent,
+            wrapped_prompt,
+            exec_dir,
+            args.task,
+            project_name,
+            args.jarvis_runner,
+            swarm=swarm,
+            elevate=elevate,
+            chat_slug=chat_slug,
         )
 
     # Deterministic verification gate (runs when main task passed and phase == act)
@@ -736,6 +767,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p_run.add_argument("--worktree", default="")
     p_run.add_argument("--swarm", action="store_true")
     p_run.add_argument("--allow-dangerous", action="store_true")
+    p_run.add_argument("--elevate", default="none", choices=("none", "adb", "shizuku", "root"))
+    p_run.add_argument("--chat", default="")
     p_run.add_argument("--jarvis-runner", default=os.path.expanduser("~/.antigem_bridge/jarvis_runner.py"))
     p_run.add_argument("--sync-drive", action="store_true")
 

@@ -9,6 +9,15 @@ set -euo pipefail
 LOCAL_DIR="${LOCAL_BRIDGE_DIR:-$HOME/.antigem_bridge}"
 ENV_FILE="${BRIDGE_ENV_FILE:-$LOCAL_DIR/.env}"
 
+# Termux-safe TMPDIR: Android AntiGem cannot use /tmp
+if [[ -z "${TMPDIR:-}" ]]; then
+  if [[ -d "/data/user/0/ai.antigem/files/usr/tmp" ]]; then
+    export TMPDIR="/data/user/0/ai.antigem/files/usr/tmp"
+  elif [[ -d "$HOME/.antigem_bridge/tmp" ]] || mkdir -p "$LOCAL_DIR/tmp" 2>/dev/null; then
+    export TMPDIR="$LOCAL_DIR/tmp"
+  fi
+fi
+
 _load_env_defaults() {
   local env_path="$1"
   [[ -f "$env_path" ]] || return 0
@@ -136,6 +145,8 @@ parse_task_file() {
   TASK_ALLOW_DANGEROUS="0"
   TASK_SWARM="0"
   TASK_BUNDLE=""
+  TASK_CWD=""
+  TASK_ELEVATE="none"
   : > "$prompt_out_file"
 
   while IFS= read -r line || [[ -n "$line" ]]; do
@@ -188,6 +199,17 @@ parse_task_file() {
           saw_header=1
           continue
         fi
+      elif [[ "$line" =~ ^#[[:space:]]*CWD:[[:space:]]*(.+)$ ]]; then
+        trimmed="$(_trim_ws "${BASH_REMATCH[1]}")"
+        if [[ -n "$trimmed" ]]; then
+          TASK_CWD="$trimmed"
+          saw_header=1
+          continue
+        fi
+      elif [[ "$line" =~ ^#[[:space:]]*ELEVATE:[[:space:]]*(none|adb|shizuku|root|NONE|ADB|SHIZUKU|ROOT)[[:space:]]*$ ]]; then
+        TASK_ELEVATE="${BASH_REMATCH[1],,}"
+        saw_header=1
+        continue
       elif [[ "$line" =~ ^#[[:space:]]*REPLY:[[:space:]]*(drive|email|both|DRIVE|EMAIL|BOTH)[[:space:]]*$ ]]; then
         TASK_REPLY="${BASH_REMATCH[1],,}"
         saw_reply=1
@@ -242,6 +264,9 @@ run_agent() {
   local task_title="$3"
   local task_project="${4:-$DEFAULT_BRIDGE_PROJECT}"
   local task_workdir="${5:-$WORKSPACE_DIR}"
+  local task_run_mode="${6:-agent}"
+  local task_elevate="${7:-none}"
+  local task_chat="${8:-}"
   local prompt_text=""
   cd "$task_workdir"
   case "$agent_name" in
@@ -267,7 +292,7 @@ run_agent() {
       local tmp_err
       tmp_out="$(mktemp)"
       tmp_err="$(mktemp)"
-      if python3 "$JARVIS_RUNNER" --agent agy --title "$task_title" --project "$task_project" --prompt-file "$prompt_file" >"$tmp_out" 2>"$tmp_err"; then
+      if python3 "$JARVIS_RUNNER" --agent agy --mode "$task_run_mode" --title "$task_title" --project "$task_project" --cwd "$task_workdir" --elevate "$task_elevate" --chat "$task_chat" --prompt-file "$prompt_file" >"$tmp_out" 2>"$tmp_err"; then
         cat "$tmp_out"
         rm -f "$tmp_out" "$tmp_err"
         return 0
@@ -378,6 +403,8 @@ run_harness() {
   local task_worktree="$9"
   local allow_dangerous="${10:-0}"
   local task_swarm="${11:-0}"
+  local task_elevate="${12:-none}"
+  local task_chat="${13:-}"
   if [[ ! -f "$BRIDGER_HARNESS" ]]; then
     echo "[AntiGem Bridge] ERROR: Harness runner not found at $BRIDGER_HARNESS" >&2
     return 1
@@ -405,6 +432,12 @@ run_harness() {
   fi
   if [[ "$task_swarm" == "1" ]]; then
     h_args+=(--swarm)
+  fi
+  if [[ -n "$task_elevate" && "$task_elevate" != "none" ]]; then
+    h_args+=(--elevate "$task_elevate")
+  fi
+  if [[ -n "$task_chat" ]]; then
+    h_args+=(--chat "$task_chat")
   fi
   python3 "$BRIDGER_HARNESS" "${h_args[@]}"
 }
@@ -636,7 +669,8 @@ process_task() {
   local exit_code=0
 
   stamp="$(date -u +"%Y-%m-%dT%H:%M:%SZ")"
-  out_file="$LOCAL_DIR/outbox/${base_name%.*}_result.md"
+  local safe_base="${base_name// /_}"
+  out_file="$LOCAL_DIR/outbox/${safe_base%.*}_result.md"
   outbox_basename="$(basename "$out_file")"
   prompt_tmp="$(mktemp)"
   parse_task_file "$slot_file" "$prompt_tmp"
@@ -653,8 +687,16 @@ process_task() {
   local task_checkpoint="$TASK_CHECKPOINT"
   local task_worktree="$TASK_WORKTREE"
   local task_allow_dangerous="$TASK_ALLOW_DANGEROUS"
-  local task_swarm="$TASK_SWARM"
+    local task_swarm="$TASK_SWARM"
   local task_bundle="$TASK_BUNDLE"
+  local task_cwd="$TASK_CWD"
+  local task_elevate="$TASK_ELEVATE"
+  if [[ -n "$task_cwd" ]]; then
+    task_cwd="${task_cwd/#\~/$HOME}"
+    if [[ -d "$task_cwd" ]]; then
+      task_workdir="$task_cwd"
+    fi
+  fi
   if [[ "$task_mode" == "harness" && "$TASK_AGENT_EXPLICIT" -eq 0 ]]; then
     task_agent="none"
   fi
@@ -738,7 +780,7 @@ process_task() {
           local bundle_rel="$task_bundle"
           [[ "$bundle_rel" == */* ]] || bundle_rel="bundles/$bundle_rel"
           local bundle_tmp
-          bundle_tmp="$(mktemp "${TMPDIR:-/tmp}/bridger_bundle_XXXXXX.bundle")"
+          bundle_tmp="$(mktemp "${TMPDIR:-/data/user/0/ai.antigem/files/usr/tmp}/bridger_bundle_XXXXXX.bundle")"
           if rclone copyto "$REMOTE_NAME:$BRIDGE_ROOT/$bundle_rel" "$bundle_tmp" --quiet 2>&1; then
             local ab_args=(apply-bundle --workdir "$task_workdir" --bundle "$bundle_tmp" --project "$task_project" --task "$base_name" --checkpoint "$task_checkpoint" --sync-drive)
             [[ -n "$task_verify" ]] && ab_args+=(--verify "$task_verify")
@@ -751,7 +793,7 @@ process_task() {
           fi
           rm -f "$bundle_tmp"
         else
-          output="$(run_harness "$prompt_tmp" "$task_workdir" "$task_project" "$base_name" "$task_phase" "$task_agent" "$task_verify" "$task_checkpoint" "$task_worktree" "$task_allow_dangerous" "$task_swarm" 2>&1)"
+          output="$(run_harness "$prompt_tmp" "$task_workdir" "$task_project" "$base_name" "$task_phase" "$task_agent" "$task_verify" "$task_checkpoint" "$task_worktree" "$task_allow_dangerous" "$task_swarm" "$task_elevate" "$task_chat" 2>&1)"
           exit_code=$?
         fi
         ui_out_tmp="$(mktemp)"
@@ -783,7 +825,10 @@ process_task() {
         } > "$swarm_tmp"
         mv "$swarm_tmp" "$prompt_tmp"
       fi
-      output="$(run_agent "$task_agent" "$prompt_tmp" "$base_name" "$task_project" "$task_workdir" 2>&1)"
+      local agent_run_mode="agent"
+      [[ "$task_swarm" == "1" ]] && agent_run_mode="swarm"
+      [[ -n "$task_cwd" && -d "$task_cwd" ]] && task_workdir="$task_cwd"
+      output="$(run_agent "$task_agent" "$prompt_tmp" "$base_name" "$task_project" "$task_workdir" "$agent_run_mode" "$task_elevate" "$task_chat" 2>&1)"
       exit_code=$?
       if [[ -f "$BRIDGER_LEDGER" ]]; then
         local ledger_in_tmp
