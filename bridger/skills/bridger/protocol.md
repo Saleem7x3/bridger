@@ -16,6 +16,7 @@ Drop `.md` or `.txt` files into `gdrive:AntiGem_Bridge/inbox/`. Optional header 
 | `# NOTIFY:` | `none`, `email` | Legacy alias kept for backward compatibility (`none` → `drive`, `email` → `both` when `# REPLY:` is omitted). |
 | `# PROJECT:` | `<project_name>` | Scope execution to `~/projects/<project_name>` (or `Gemini Bridge - <project>`). |
 | `# CHAT:` | `<chat_slug>` | Route email subjects to `[<Tag>:<chat_slug>]`. |
+| `# TO_EMAIL:` | `<gmail_address>` | **Required whenever Gmail reply mode (`# REPLY: email`/`both` or `# NOTIFY: email`) is used.** Pre-tells AntiGem which Gmail address to send the reply to (supports multi-Gmail `.env` matching via `GMAIL_ADDRESS_<N>` or `GMAIL_ACCOUNTS`). |
 | `# HOP:` | `N/M` | Track multi-hop sequential workflows. |
 | `# BATCH:` | `<batch_id> <total>` | Fan-in batch execution and combined summary notification. |
 
@@ -56,5 +57,6 @@ To avoid $O(N^2)$ context bloat in the main cloud session from synchronous $N$-t
   - `# CWD: /abs/path` — Explicit target directory injected into headless directives so AntiGem agents never stall on `AskUserQuestion`.
   - `# ELEVATE: none|adb|shizuku|root` — Default `none`; explicitly authorizes `adb shell`, `rish -c`, or `su -c` only when requested.
 - **Background Task (`system_notice`) Capture:** `jarvis_runner.py` monitors `~/.gemini/antigravity-cli/brain/<conv_id>/.system_generated/tasks/*.log` and waits for `system_notice` completion before capturing output or running `KEEP_JARVIS_UI_CHAT=0` cleanup.
-- **AntiGem Ledger Sanitization:** `bridger_ledger.py` strips `<!-- thought:ID -->`, `<details>Thinking Process</details>`, `<antigem-expansion>`, `` progress-bar spam, and duplicate background blocks, extracts structured tool calls with exit codes, and recovers truncated `file://` step outputs into `~/.antigem_bridge/logs/raw/`.
+- **AntiGem Ledger Sanitization:** `bridger_ledger.py` strips `<!-- thought:ID -->`, `<details>Thinking Process</details>`, `<antigem-expansion>`, `
+` progress-bar spam, and duplicate background blocks, extracts structured tool calls with exit codes, and recovers truncated `file://` step outputs into `~/.antigem_bridge/logs/raw/`.
 - **Sidebar Interop Tagging:** Automated chats are prefixed `[Bridger:Agent]`, `[Bridger:Harness]`, `[Bridger:Subagent]`, or `[Bridger:Swarm]` for clean filtering in AntiGem's sidebar.

@@ -1194,6 +1194,9 @@ class BridgerBackend:
                 ]
                 if chat:
                     cmd.extend(["--chat", chat])
+                to_email = str(payload.get("to_email") or "").strip()
+                if to_email:
+                    cmd.extend(["--to", to_email])
                 try:
                     proc = subprocess.run(cmd, capture_output=True, text=True, timeout=30)
                     out_txt = "\n".join(x.strip() for x in (proc.stdout, proc.stderr) if x.strip())

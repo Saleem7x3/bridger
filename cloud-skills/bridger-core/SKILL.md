@@ -46,6 +46,7 @@ Headers may appear in any order within the first 15 lines of the file and are st
 - `# NOTIFY: none` / `# NOTIFY: email` (legacy alias when `# REPLY:` is omitted: `none` → `drive`, `email` → `both`).
 - `# PROJECT: <project_name>` (default `Gemini Bridge`; scopes execution to the resolved project directory).
 - `# CHAT: <chat_slug>` (snake_case identifier matching `[a-zA-Z0-9_-]+`, e.g., `movin_apk_build`; REQUIRED whenever `# REPLY: email`/`both` or `# NOTIFY: email` is used so callbacks route strictly back to this chat).
+- `# TO_EMAIL: <gmail_address>` (**REQUIRED whenever `# REPLY: email`/`both` or `# NOTIFY: email` is used** — pre-tells AntiGem which Gmail address to send the reply to, because `~/.antigem_bridge/.env` may store multiple Gmail accounts and App Passwords).
 - `# HOP: <current>/<max>` (e.g., `# HOP: 1/3` — caps autonomous Build → Fail → Fix → Verify loops).
 - `# BATCH: <batch_id> <total>` (e.g., `# BATCH: batch_01 3` — runs up to `MAX_WORKERS=3` concurrently and holds `[AntiGem-Done:<chat_slug>]` until all `<total>` tasks finish).
 
@@ -69,7 +70,7 @@ To make the current cloud chat selectable in the local Bridger Mini App's **Targ
 3. **Provision per-chat Gmail schedules (when using Gmail Mode)**:
    - Check existing email-based schedules (e.g., `schedules:list`) for `subject:"[AntiGem-Done:<chat_slug>]"` and `subject:"[AntiGem-Alert:<chat_slug>]"`.
    - If missing, create email-based schedules for `subject:"[AntiGem-Done:<chat_slug>]"` and `subject:"[AntiGem-Alert:<chat_slug>]"` (plus optionally `subject:"[To-Gemini:<chat_slug>]"` if the user wants to push ad-hoc messages from the Mini App UI straight into this chat).
-4. Include both `# REPLY: both` (or `# NOTIFY: email`) and `# CHAT: <chat_slug>` on every Gmail Mode task queued from this chat.
+4. Include `# REPLY: email` (or `both`), `# CHAT: <chat_slug>`, **and `# TO_EMAIL: <active_gmail>`** on every Gmail Mode task queued from this chat (in addition to setting `"notify_email"` in `chats/<chat_slug>.json`), so AntiGem always knows which Gmail account in `.env` to send to.
 
 ## Choosing the Right Mode
 
@@ -108,7 +109,7 @@ To make the current cloud chat selectable in the local Bridger Mini App's **Targ
 
 ## Email-First Wake-Up & Cloud Account Registration (v2.4)
 - **Fastest Experience:** During first-time setup, **heavily recommend Email Integration (`REPLY_MODE=email` or `both` + `EMAIL_FORMAT=minimal`)** — the email carries only the smallest 1-line wake-up ping (`exit=`, `task=`, `outbox=`, `board=`, `receipt=`) and when woken you check the relevant Drive workspace/outbox directly. Keep the Drive timer trick as a zero-setup fallback.
-- **Auto-Register Your Cloud Account Email (`notify_email`):** At the start of a new Bridger chat or project, include `"notify_email": "<your_active_google_account_email>"` inside `AntiGem_Bridge/chats/<slug>.json` so `gmail_push.py` automatically knows which address to wake up for that chat/project.
+- **Mandatory Recipient Email (`# TO_EMAIL:` + `notify_email`):** Whenever Gmail reply mode (`# REPLY: email`/`both` or `# NOTIFY: email`) is used, **always pre-tell AntiGem the exact Gmail address to send to** via `# TO_EMAIL: <active_gmail>` in the task header AND `"notify_email": "<active_gmail>"` in `AntiGem_Bridge/chats/<slug>.json`. Because `~/.antigem_bridge/.env` may hold multiple Gmail accounts and App Passwords (`GMAIL_ADDRESS_<N>` / `GMAIL_ACCOUNTS`), `gmail_push.py` matches the target address to the right account automatically.
 - **AntiGem Token Conservation:** Prefer Cloud VM + 1-shot `# BUNDLE:` and zero-token modes for deterministic work; keep AntiGem's MCP config in `lean` profile (`bridger_mcp_profile.py set lean`) when heavy extensions aren't needed.
 
 ## Bridger v2.5 Runtime Enhancements
@@ -116,5 +117,6 @@ To make the current cloud chat selectable in the local Bridger Mini App's **Targ
   - `# CWD: /abs/path` — Explicit target directory injected into headless directives so AntiGem agents never stall on `AskUserQuestion`.
   - `# ELEVATE: none|adb|shizuku|root` — Default `none`; explicitly authorizes `adb shell`, `rish -c`, or `su -c` only when requested.
 - **Background Task (`system_notice`) Capture:** `jarvis_runner.py` monitors `~/.gemini/antigravity-cli/brain/<conv_id>/.system_generated/tasks/*.log` and waits for `system_notice` completion before capturing output or running `KEEP_JARVIS_UI_CHAT=0` cleanup.
-- **AntiGem Ledger Sanitization:** `bridger_ledger.py` strips `<!-- thought:ID -->`, `<details>Thinking Process</details>`, `<antigem-expansion>`, `` progress-bar spam, and duplicate background blocks, extracts structured tool calls with exit codes, and recovers truncated `file://` step outputs into `~/.antigem_bridge/logs/raw/`.
+- **AntiGem Ledger Sanitization:** `bridger_ledger.py` strips `<!-- thought:ID -->`, `<details>Thinking Process</details>`, `<antigem-expansion>`, `
+` progress-bar spam, and duplicate background blocks, extracts structured tool calls with exit codes, and recovers truncated `file://` step outputs into `~/.antigem_bridge/logs/raw/`.
 - **Sidebar Interop Tagging:** Automated chats are prefixed `[Bridger:Agent]`, `[Bridger:Harness]`, `[Bridger:Subagent]`, or `[Bridger:Swarm]` for clean filtering in AntiGem's sidebar.

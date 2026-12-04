@@ -1,7 +1,15 @@
 #!/usr/bin/env python3
 """Push tagged bridge notifications via Gmail SMTP SSL.
 
-Loads GMAIL_ADDRESS and GMAIL_APP_PASSWORD from ~/.antigem_bridge/.env.
+Loads Gmail credentials from ~/.antigem_bridge/.env.
+Supports single-account (.env GMAIL_ADDRESS + GMAIL_APP_PASSWORD) and
+multi-account configurations:
+  - GMAIL_ADDRESS_2 / GMAIL_APP_PASSWORD_2 (or any matching _<SUFFIX>)
+  - GMAIL_ACCOUNTS="a@gmail.com:app_pass_1,b@gmail.com:app_pass_2"
+
+When a target recipient (--to, chats/<slug>.json notify_email, or
+GMAIL_TO_ADDRESS) matches one of the configured Gmail accounts in .env,
+that matching account + App Password is used to send the notification.
 If .env is missing or incomplete, prints a setup notice to stderr and exits 0
 (or exits 1 when --strict is specified).
 """
@@ -65,24 +73,86 @@ def resolve_chat_notify_email(chat_slug: str, env_path: str) -> str:
     return ""
 
 
-def load_credentials(env_path: str) -> tuple[str, str, str] | None:
-    """Return (gmail_address, app_password, to_address) or None if missing/incomplete."""
+def load_accounts(
+    env_path: str,
+) -> tuple[dict[str, tuple[str, str]], tuple[str, str] | None, str]:
+    """Load all configured Gmail accounts from env_path.
+
+    Returns (accounts_by_lower_email, primary_pair, default_to_address).
+    """
     if not os.path.exists(env_path):
-        return None
+        return {}, None, ""
     try:
         with open(env_path, "r", encoding="utf-8") as f:
             if not f.read().strip():
-                return None
+                return {}, None, ""
         parsed = parse_env_file(env_path)
     except OSError:
-        return None
+        return {}, None, ""
 
-    address = parsed.get("GMAIL_ADDRESS", "").strip()
-    password = parsed.get("GMAIL_APP_PASSWORD", "").strip()
-    to_address = parsed.get("GMAIL_TO_ADDRESS", "").strip() or address
-    if not address or not password:
+    accounts: dict[str, tuple[str, str]] = {}
+    primary: tuple[str, str] | None = None
+
+    def _register(addr: str, pwd: str, is_primary: bool = False) -> None:
+        nonlocal primary
+        a = (addr or "").strip()
+        p = (pwd or "").strip()
+        if not a or not p or not EMAIL_RE.fullmatch(a):
+            return
+        accounts[a.lower()] = (a, p)
+        if is_primary or primary is None:
+            primary = (a, p)
+
+    # 1. Primary GMAIL_ADDRESS / GMAIL_APP_PASSWORD
+    _register(
+        parsed.get("GMAIL_ADDRESS", ""),
+        parsed.get("GMAIL_APP_PASSWORD", ""),
+        is_primary=True,
+    )
+
+    # 2. Suffixed pairs: GMAIL_ADDRESS_<SUFFIX> / GMAIL_APP_PASSWORD_<SUFFIX>
+    for key, val in parsed.items():
+        if key.startswith("GMAIL_ADDRESS_"):
+            suffix = key[len("GMAIL_ADDRESS_"):]
+            if suffix:
+                pwd = parsed.get(f"GMAIL_APP_PASSWORD_{suffix}", "")
+                _register(val, pwd)
+
+    # 3. Compact multi-account list: GMAIL_ACCOUNTS="a@gmail.com:pass1,b@gmail.com:pass2"
+    raw_accounts = parsed.get("GMAIL_ACCOUNTS", "").strip()
+    if raw_accounts:
+        for entry in re.split(r"[,;]+", raw_accounts):
+            entry = entry.strip()
+            if ":" not in entry:
+                continue
+            addr, pwd = entry.split(":", 1)
+            _register(addr, pwd)
+
+    default_to = parsed.get("GMAIL_TO_ADDRESS", "").strip()
+    if not default_to and primary is not None:
+        default_to = primary[0]
+
+    return accounts, primary, default_to
+
+
+def load_credentials(env_path: str) -> tuple[str, str, str] | None:
+    """Return (gmail_address, app_password, to_address) or None if missing/incomplete."""
+    _accounts, primary, default_to = load_accounts(env_path)
+    if primary is None:
         return None
-    return address, password, to_address
+    return primary[0], primary[1], (default_to or primary[0])
+
+
+def select_sender_for_recipient(
+    accounts: dict[str, tuple[str, str]],
+    primary: tuple[str, str],
+    to_address: str,
+) -> tuple[str, str]:
+    """Use the matching .env Gmail account if to_address is configured, else primary."""
+    key = (to_address or "").strip().lower()
+    if key and key in accounts:
+        return accounts[key]
+    return primary
 
 
 def validate_tag(value: str) -> str:
@@ -199,8 +269,8 @@ def main(argv: list[str] | None = None) -> int:
         return 1
 
     env_path = os.path.expanduser(args.env_file)
-    creds = load_credentials(env_path)
-    if creds is None:
+    accounts, primary, default_to = load_accounts(env_path)
+    if primary is None:
         print(
             f"[gmail_push] Setup notice: {env_path} is missing, empty, or lacks "
             "GMAIL_ADDRESS / GMAIL_APP_PASSWORD. Copy ~/.antigem_bridge/.env.example "
@@ -212,15 +282,17 @@ def main(argv: list[str] | None = None) -> int:
             print(f"[gmail_push] DRY RUN (unconfigured): Subject={subject!r}, BodyBytes={len(body.encode('utf-8'))}")
         return 1 if args.strict else 0
 
-    address, app_password, default_to = creds
     explicit_to = (getattr(args, "to", "") or "").strip()
     if explicit_to and EMAIL_RE.fullmatch(explicit_to):
         to_address = explicit_to
     else:
         chat_slug = args.chat or (args.tag.split(":", 1)[1] if ":" in args.tag else "")
-        to_address = resolve_chat_notify_email(chat_slug, args.env_file) or default_to
+        to_address = resolve_chat_notify_email(chat_slug, args.env_file) or default_to or primary[0]
+
+    address, app_password = select_sender_for_recipient(accounts, primary, to_address)
+
     if args.dry_run:
-        print(f"[gmail_push] DRY RUN")
+        print("[gmail_push] DRY RUN")
         print(f"From: {address}")
         print(f"To: {to_address}")
         print(f"Subject: {subject}")
@@ -234,7 +306,7 @@ def main(argv: list[str] | None = None) -> int:
         print(f"[gmail_push] Failed to send email: {exc}", file=sys.stderr)
         return 1
 
-    print(f"[gmail_push] Sent {subject!r} to {to_address}")
+    print(f"[gmail_push] Sent {subject!r} from {address} to {to_address}")
     return 0
 
 

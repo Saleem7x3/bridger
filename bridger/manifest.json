@@ -1,9 +1,9 @@
 {
-  "description": "Turn any Drive-connected cloud chatbot (Gemini, Claude, ChatGPT) into a local Hermes/OpenClaw-style agent\u2014connects cloud AI to agentic CLIs (Antigravity, Claude Code, Codex, OpenCode, AntiGem) with toggleable Drive/Email replies, shared BOARD.json state, and no VPS or webhooks.",
+  "description": "Turn any Drive-connected cloud chatbot (Gemini, Claude, ChatGPT) into a local Hermes/OpenClaw-style agent—connects cloud AI to agentic CLIs (Antigravity, Claude Code, Codex, OpenCode, AntiGem) with toggleable Drive/Email replies, shared BOARD.json state, and no VPS or webhooks.",
   "icon": "icon.svg",
   "id": "bridger",
   "manifest_version": 3,
   "name": "Bridger",
   "skills": "skills",
-  "version": "2.4.0"
+  "version": "2.5.1"
 }

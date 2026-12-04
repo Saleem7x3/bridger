@@ -44,7 +44,7 @@ Edit `~/.antigem_bridge/.env`:
 - `OUTBOX_ARCHIVE_HOURS=24` *(default)* — Auto-archives `outbox/` files older than 24h into `outbox/archive/YYYY-MM-DD/`.
 - `ALERT_ON_ERROR=1` *(default)* — Whenever Gmail credentials are configured in `.env`, any non-zero task exit code automatically fires an `[AntiGem-Alert]` (or `[AntiGem-Alert:<chat_slug>]`) email even when `REPLY_MODE=drive` or `# NOTIFY: none`. Set `ALERT_ON_ERROR=0` to suppress error-alert emails.
 
-If using `email`, `both`, or `ALERT_ON_ERROR=1`, set `GMAIL_ADDRESS`, `GMAIL_APP_PASSWORD`, and optionally `GMAIL_TO_ADDRESS` (see `setup-gmail.md`).
+If using `email`, `both`, or `ALERT_ON_ERROR=1`, set `GMAIL_ADDRESS`, `GMAIL_APP_PASSWORD`, and optionally `GMAIL_TO_ADDRESS` (see `setup-gmail.md`). If AntiGem serves multiple cloud Gemini accounts, add extra pairs (`GMAIL_ADDRESS_2`/`GMAIL_APP_PASSWORD_2` or `GMAIL_ACCOUNTS="a@gmail.com:pass1,b@gmail.com:pass2"`) — `gmail_push.py` automatically selects the matching sender account when a task specifies `# TO_EMAIL: <email>` or `chats/<slug>.json` sets `notify_email`.
 
 ### Choose Default Agentic CLI (`AGENT_BIN`)
 Set `AGENT_BIN` in `~/.antigem_bridge/.env` (or override per task with `# AGENT:`):

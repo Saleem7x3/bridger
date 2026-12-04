@@ -135,6 +135,7 @@ parse_task_file() {
   TASK_REPLY="$REPLY_MODE"
   TASK_NOTIFY="none"
   TASK_CHAT=""
+  TASK_TO_EMAIL=""
   TASK_HOP=""
   TASK_BATCH_ID=""
   TASK_BATCH_TOTAL=""
@@ -235,6 +236,10 @@ parse_task_file() {
         continue
       elif [[ "$line" =~ ^#[[:space:]]*CHAT:[[:space:]]*([a-zA-Z0-9_-]+)[[:space:]]*$ ]]; then
         TASK_CHAT="${BASH_REMATCH[1]}"
+        saw_header=1
+        continue
+      elif [[ "$line" =~ ^#[[:space:]]*(TO_EMAIL|to_email):[[:space:]]*([^[:space:]]+@[^[:space:]]+\.[^[:space:]]+)[[:space:]]*$ ]]; then
+        TASK_TO_EMAIL="${BASH_REMATCH[2]}"
         saw_header=1
         continue
       elif [[ "$line" =~ ^#[[:space:]]*HOP:[[:space:]]*([0-9]+)[[:space:]]*/[[:space:]]*([0-9]+)[[:space:]]*$ ]]; then
@@ -471,6 +476,7 @@ notify_task_email() {
   local task_mode="${11:-agent}"
   local task_chat="${12:-}"
   local force_tag="${13:-}"
+  local task_to_email="${14:-}"
 
   if [[ ! -f "$GMAIL_PUSH" ]]; then
     echo "[AntiGem Bridge] Warning: gmail_push.py not found at $GMAIL_PUSH; skipping email notification" >&2
@@ -529,6 +535,9 @@ notify_task_email() {
     if [[ -n "$task_chat" ]]; then
       gmail_args+=(--chat "$task_chat")
     fi
+    if [[ -n "$task_to_email" ]]; then
+      gmail_args+=(--to "$task_to_email")
+    fi
     python3 "$GMAIL_PUSH" "${gmail_args[@]}" || push_rc=$?
     rm -f "$summary_tmp"
     return "$push_rc"
@@ -543,7 +552,7 @@ notify_task_email() {
   local batch_decision="HOLD:0"
   exec 200>"$lock_file"
   flock -x 200
-  batch_decision="$(python3 - "$items_dir" "$notified_marker" "$summary_tmp" "$batch_id" "$batch_total" "$base_name" "$outbox_file" "$exit_code" "$task_project" "$task_hop" "$stamp" "$REMOTE_NAME:$BRIDGE_ROOT/outbox" "$task_mode" "$task_chat" <<'PY'
+  batch_decision="$(python3 - "$items_dir" "$notified_marker" "$summary_tmp" "$batch_id" "$batch_total" "$base_name" "$outbox_file" "$exit_code" "$task_project" "$task_hop" "$stamp" "$REMOTE_NAME:$BRIDGE_ROOT/outbox" "$task_mode" "$task_chat" "$task_to_email" <<'PY'
 import glob
 import json
 import os
@@ -564,6 +573,7 @@ import sys
     outbox_prefix,
     task_mode,
     chat,
+    to_email,
 ) = sys.argv[1:]
 
 batch_total = int(batch_total_raw)
@@ -578,6 +588,7 @@ record = {
     "exit_code": exit_code,
     "workspace": workspace,
     "chat": chat,
+    "to_email": to_email,
     "hop": hop,
     "timestamp": stamp,
 }
@@ -594,6 +605,8 @@ for path in sorted(glob.glob(os.path.join(items_dir, "*.json"))):
 completed_count = len(items)
 chats = [item.get("chat", "") for item in items if item.get("chat")]
 batch_chat = chat or (chats[0] if chats else "")
+to_emails = [item.get("to_email", "") for item in items if item.get("to_email")]
+batch_to_email = to_email or (to_emails[0] if to_emails else "")
 
 if not os.path.exists(notified_marker) and completed_count >= batch_total:
     with open(notified_marker, "w", encoding="utf-8") as f:
@@ -619,7 +632,7 @@ if not os.path.exists(notified_marker) and completed_count >= batch_total:
         )
     with open(summary_path, "w", encoding="utf-8") as f:
         f.write("\n".join(lines) + "\n")
-    print(f"SEND:{completed_count}:{batch_chat}")
+    print(f"SEND|{completed_count}|{batch_chat}|{batch_to_email}")
 else:
     print(f"HOLD:{completed_count}")
 PY
@@ -627,10 +640,12 @@ PY
   flock -u 200
   exec 200>&-
 
-  if [[ "$batch_decision" == SEND:* ]]; then
-    local send_payload="${batch_decision#SEND:}"
-    local completed_count="${send_payload%%:*}"
-    local resolved_batch_chat="${send_payload#*:}"
+  if [[ "$batch_decision" == SEND\|* ]]; then
+    local send_payload="${batch_decision#SEND|}"
+    local completed_count="${send_payload%%|*}"
+    local rest_payload="${send_payload#*|}"
+    local resolved_batch_chat="${rest_payload%%|*}"
+    local resolved_batch_to_email="${rest_payload#*|}"
     local batch_gmail_args=(
       --tag "AntiGem-Done"
       --subject-suffix "Batch $batch_id ($completed_count/$batch_total)"
@@ -639,6 +654,9 @@ PY
     )
     if [[ -n "$resolved_batch_chat" ]]; then
       batch_gmail_args+=(--chat "$resolved_batch_chat")
+    fi
+    if [[ -n "$resolved_batch_to_email" ]]; then
+      batch_gmail_args+=(--to "$resolved_batch_to_email")
     fi
     python3 "$GMAIL_PUSH" "${batch_gmail_args[@]}" || true
   fi
@@ -679,6 +697,7 @@ process_task() {
   task_reply="$TASK_REPLY"
   task_notify="$TASK_NOTIFY"
   task_chat="$TASK_CHAT"
+  local task_to_email="$TASK_TO_EMAIL"
   task_hop="$TASK_HOP"
   task_batch_id="$TASK_BATCH_ID"
   task_batch_total="$TASK_BATCH_TOTAL"
@@ -887,7 +906,7 @@ process_task() {
     drive)
       rclone copyto "$out_file" "$REMOTE_NAME:$BRIDGE_ROOT/outbox/$outbox_basename" --quiet || true
       if [[ "$exit_code" -ne 0 && "$ALERT_ON_ERROR" == "1" ]]; then
-        notify_task_email           "$base_name"           "$outbox_basename"           "$task_project"           "$display_agent"           "$exit_code"           "$task_hop"           "$task_batch_id"           "$task_batch_total"           "$output"           "$stamp"           "$task_mode"           "$task_chat"           "AntiGem-Alert" || true
+        notify_task_email           "$base_name"           "$outbox_basename"           "$task_project"           "$display_agent"           "$exit_code"           "$task_hop"           "$task_batch_id"           "$task_batch_total"           "$output"           "$stamp"           "$task_mode"           "$task_chat"           "AntiGem-Alert"           "$task_to_email" || true
       fi
       ;;
     email)
@@ -903,7 +922,9 @@ process_task() {
         "$output" \
         "$stamp" \
         "$task_mode" \
-        "$task_chat"; then
+        "$task_chat" \
+        "" \
+        "$task_to_email"; then
         echo "[AntiGem Bridge] Warning: email reply failed for $base_name; falling back to Drive outbox/" >&2
         rclone copyto "$out_file" "$REMOTE_NAME:$BRIDGE_ROOT/outbox/$outbox_basename" --quiet || true
       fi
@@ -922,7 +943,9 @@ process_task() {
         "$output" \
         "$stamp" \
         "$task_mode" \
-        "$task_chat" || true
+        "$task_chat" \
+        "" \
+        "$task_to_email" || true
       ;;
   esac
 
