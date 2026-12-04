@@ -1,10 +1,10 @@
 ---
 name: use-harness
-description: Always use by default on every coding, debugging, refactoring, Bridger, repository, or multi-step software engineering task. Operates inside Bridger v2.2 using Agent-First subagent/swarm context offloading (eliminating O(N^2) synchronous loop bloat), <thinking>-stripped Execution Ledgers, per-project Drive BOARD.json blackboards, 6-field JSON receipts, Cloud-First 1-shot Git Bundle shipping (# BUNDLE:), hidden git checkpoints, git worktree isolation, deterministic # VERIFY: gates, ultra-minimal 1-line email wake-ups, and 3-strike doom-loop protection.
+description: Always use by default on every coding, debugging, refactoring, Bridger, repository, or multi-step software engineering task. Operates inside Bridger v2.5 using Agent-First subagent/swarm context offloading (eliminating O(N^2) synchronous loop bloat), <thinking>-stripped Execution Ledgers, per-project Drive BOARD.json blackboards, 6-field JSON receipts, Cloud-First 1-shot Git Bundle shipping (# BUNDLE:), hidden git checkpoints, git worktree isolation, deterministic # VERIFY: gates, ultra-minimal 1-line email wake-ups, and 3-strike doom-loop protection.
 ---
 # use-harness
 
-Operate every coding and engineering task inside Bridger v2.2's **Agent-First Dual-Layer Harness**, offloading multi-step loops to subagents and local swarms so the main session stays lean and free of $O(N^2)$ context bloat.
+Operate every coding and engineering task inside Bridger v2.5's **Agent-First Dual-Layer Harness**, offloading multi-step loops to subagents and local swarms so the main session stays lean and free of $O(N^2)$ context bloat.
 
 ## When to Use
 
@@ -57,3 +57,6 @@ Operate every coding and engineering task inside Bridger v2.2's **Agent-First Du
 - **AntiGem Ledger Sanitization:** `bridger_ledger.py` strips `<!-- thought:ID -->`, `<details>Thinking Process</details>`, `<antigem-expansion>`, `
 ` progress-bar spam, and duplicate background blocks, extracts structured tool calls with exit codes, and recovers truncated `file://` step outputs into `~/.antigem_bridge/logs/raw/`.
 - **Sidebar Interop Tagging:** Automated chats are prefixed `[Bridger:Agent]`, `[Bridger:Harness]`, `[Bridger:Subagent]`, or `[Bridger:Swarm]` for clean filtering in AntiGem's sidebar.
+
+## Cloud-Side Agent Harness Pairing
+- Pair `use-harness` with `agent-harness` (`cloud-skills/agent-harness/SKILL.md`) as the default cloud-side discipline: `agent-harness` governs the 5-stage Inspect -> Plan -> Execute -> Verify -> Ledger loop, execution modes (`plan`, `default`, `auto`), context-budget pointer demotion, and 2-failure re-plan triggers, while `use-harness` governs the Bridger v2.5 dual-layer transport, `# BUNDLE:` shipping, `# WORKTREE:` isolation, and `# VERIFY:` gates.

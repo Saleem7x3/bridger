@@ -15,17 +15,18 @@ Inside `AntiGem_Bridge`, locate (or create if missing) these subfolders:
 - `chats/` — cloud chat registry (`<chat_slug>.json`) synced to the local Bridger Mini App UI.
 - `bridger-setup/` — Drive mirror of `SETUP_CLOUD.md` and `cloud-skills/` (used automatically if GitHub access is unavailable).
 
-### 2. Install the 4 Generalized Cloud Skills
+### 2. Install the 6 Generalized Cloud Skills
 Load the skill definitions from **either**:
 - **GitHub:** `cloud-skills/` in `https://github.com/Saleem7x3/bridger`, **or**
 - **Google Drive Mirror (fallback when GitHub is blocked):** `AntiGem_Bridge/bridger-setup/cloud-skills/`
 
-Save these 5 skills in your platform's skill/instructions store (preserving all references):
+Save these 6 skills in your platform's skill/instructions store (preserving all references):
 1. `bridger-core` (`cloud-skills/bridger-core/SKILL.md`) — Drive queue protocol, automatic folder discovery, `# MODE: bash|mcp|agent`, `# REPLY: drive|email|both`, `# CHAT`, `# HOP`, `# BATCH`, and per-chat Gmail schedule provisioning.
 2. `spawn-subagents` (`cloud-skills/spawn-subagents/SKILL.md`) — 2–4 parallel subtasks defaulting to zero-token `# MODE: bash` / `# MODE: mcp`.
 3. `spawn-mini-swarm` (`cloud-skills/spawn-mini-swarm/SKILL.md`) — 4+ complex subtasks via two-tier swarm delegation.
 4. `android-dev` (`cloud-skills/android-dev/SKILL.md` + `cloud-skills/android-dev/references/*.md`) — Cloud VM vs. on-phone `adev` Android build routing and troubleshooting.
 5. `use-harness` (`cloud-skills/use-harness/SKILL.md`) — Dual-layer engineering harness contract (Repo Maps, `.bridger/state.json`, Cloud-First Git Bundle loops, checkpoints, worktrees, `# VERIFY:` gates, and doom-loop recovery).
+6. `agent-harness` (`cloud-skills/agent-harness/SKILL.md`) — Default cloud-side structured agent harness (5-stage Inspect -> Plan -> Execute -> Verify -> Ledger loop, `plan`/`default`/`auto` execution modes, context-budget pointer demotion, 2-failure re-plan triggers, and compact Execution Ledgers). Save a standing memory/custom-instruction preference to apply `agent-harness` (alongside `use-harness`) by default on multi-step engineering, automation, and research workflows.
 
 *(If your cloud AI platform does not support saving multi-file skills, store the skill instructions in your Custom Instructions / Project Knowledge / Memory instead.)*
 
